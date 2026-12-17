@@ -213,11 +213,26 @@ def dispatcher_server(dispatcher: Dispatcher) -> MCPServer:
     return server
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+WILDCARD_HOSTS = ("0.0.0.0", "::")
+
+
+def _host_header(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def worker_server(
     queue: Queue, config: Config, port: int, *, events: EventSubscriptions, oauth: bool = False,
+    host: str = "127.0.0.1",
 ) -> EventsMCPServer:
+    if not host.strip() or any(c.isspace() for c in host):
+        raise ValueError("Worker host must be a non-blank address without whitespace.")
+    if host not in LOOPBACK_HOSTS and not oauth:
+        raise ValueError("Bind a non-loopback worker host only in OAuth mode (--oauth).")
     settings = {}
     hosts = [f"127.0.0.1:{port}", f"localhost:{port}"]
+    if host not in LOOPBACK_HOSTS and host not in WILDCARD_HOSTS:
+        hosts.append(_host_header(host, port))
     scope = None
     if oauth:
         if not config.oauth:
@@ -239,7 +254,7 @@ def worker_server(
             "auth": AuthSettings(issuer_url=AnyHttpUrl(f"http://127.0.0.1:{port}"), resource_server_url=None),
         }
     server = EventsMCPServer(
-        "dot-bridge worker", host="127.0.0.1", port=port, stateless_http=True, json_response=True,
+        "dot-bridge worker", host=host, port=port, stateless_http=True, json_response=True,
         events=events, instructions=WORKER_INSTRUCTIONS,
         max_request_body_size=1024 * 1024,
         transport_security=TransportSecuritySettings(

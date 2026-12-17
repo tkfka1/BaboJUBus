@@ -10,7 +10,7 @@ BaboJUBus runs two separate processes backed by one shared local SQLite database
 Local coding agent / shell
    │ (MCP stdio or CLI)
    ▼
-Dispatcher ──► SQLite queue ◄───────────── Worker (Streamable HTTP on 127.0.0.1)
+Dispatcher ──► SQLite queue ◄───────────── Worker (Streamable HTTP, loopback by default)
    │                                       ▲
    │ (Dot Mail SMTP / MCP Events webhook)  │ (HTTPS reverse proxy or tunnel + OAuth 2.1)
    ▼                                       │
@@ -66,8 +66,8 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 ## Security controls
 
 - **Worker transport hardening:**
-  - Binds exclusively to `127.0.0.1` (`stateless_http=True`, `json_response=True`).
-  - Enables MCP SDK DNS rebinding protection (`allowed_hosts` restricted to loopback and, in OAuth mode, the `resource_url` host; `allowed_origins=[]`).
+  - Binds to `127.0.0.1` by default (`stateless_http=True`, `json_response=True`). `--host` selects another bind address only in OAuth mode; bearer mode refuses non-loopback addresses.
+  - Enables MCP SDK DNS rebinding protection (`allowed_hosts` restricted to loopback, a specific non-wildcard `--host`, and, in OAuth mode, the `resource_url` host; `allowed_origins=[]`).
   - Enforces a 1 MiB HTTP request body limit (`max_request_body_size`).
 - **Authentication:**
   - Bearer mode compares tokens with `hmac.compare_digest` against unique environment-supplied tokens (`>= 32` characters).

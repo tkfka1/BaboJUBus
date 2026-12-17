@@ -257,7 +257,7 @@ Inspect task states, progress, results, and notification delivery attempts. Like
 ### `dispatcher` and `worker`
 
 - `babojubus [--config PATH] dispatcher`: runs the local dispatcher MCP server on stdio.
-- `babojubus [--config PATH] worker [--port 8731] [--oauth]`: runs the worker Streamable HTTP MCP server on `127.0.0.1:<port>/mcp`.
+- `babojubus [--config PATH] worker [--host 127.0.0.1] [--port 8731] [--oauth]`: runs the worker Streamable HTTP MCP server on `<host>:<port>/mcp`. The default host is loopback. A non-loopback `--host` (for example `0.0.0.0` when a reverse proxy runs on another host or in a container network) requires `--oauth`; the worker still speaks plain HTTP, so terminate TLS in the proxy and restrict who can reach the port.
 
 ## MCP tools
 
@@ -332,7 +332,7 @@ The queue commits before notification delivery. Tasks remain queued when a notic
 - **`bridge_submit_result` fails with `Task revision changed`.** A follow-up instruction was added via `bridge_add_instruction`. Call `bridge_get_task` to read the latest `updates` and `revision`, then resubmit with the new revision number.
 - **`bridge_claim_tasks` returns `[]` even though tasks are queued.** The worker already holds 6 active, unexpired leases across all batches. Submit results or wait for leases to expire before claiming more.
 - **OAuth token rejected (`401`).** Verify the token uses `RS256`, `iss` matches `oauth.issuer`, `aud` matches `oauth.resource_url`, `scope` includes `oauth.scope`, `exp` is valid, and `sub` matches a worker's `oauth_subject`.
-- **Reverse proxy or tunnel returns `421` / invalid `Host` error.** DNS rebinding protection only allows `127.0.0.1:<port>`, `localhost:<port>`, and the host from `oauth.resource_url`. Ensure your proxy or tunnel forwards one of those `Host` headers.
+- **Reverse proxy or tunnel returns `421` / invalid `Host` error.** DNS rebinding protection only allows `127.0.0.1:<port>`, `localhost:<port>`, a specific non-wildcard `--host` as `<host>:<port>`, and the host from `oauth.resource_url`. Ensure your proxy or tunnel forwards one of those `Host` headers.
 - **SMTP notification fails with `No SMTP credential is configured`.** Confirm the environment variable named in `smtp.password_env_by_sender` is set and non-empty in the process that runs `dispatch` or `dispatcher` (for stdio MCP, set it in the client's `env` block).
 
 ## Rolling upgrade

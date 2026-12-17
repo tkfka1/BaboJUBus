@@ -26,6 +26,7 @@ from babojubus.doorbell import Doorbell
 from babojubus.mcp_events import EVENT, EventSubscriptions
 from babojubus.prepare import DIFF_ARTIFACT, prepare_task
 from babojubus.queue import Queue, Result, Task
+from mcp.server.auth.provider import AccessToken
 from babojubus.server import OAuthVerifier, worker_server
 from test_mcp_events import KEY, ScriptedCallback, during_reserved_write, params
 
@@ -522,6 +523,39 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                         await self.assert_worker_guidance(dot, scope=self.config.oauth.scope)
                         claim = await dot.call_tool("bridge_claim_tasks", {})
                         self.assertEqual(claim.structured_content, {"tasks": []})
+
+    async def test_worker_host_binding(self):
+        with patch.dict(os.environ, {"DOT_TEST_TOKEN": TOKEN, "OTHER_TEST_TOKEN": OTHER}):
+            self.assertEqual(worker_server(self.queue, self.config, 8731, events=self.events)._transport_options["host"], "127.0.0.1")
+            for host in ("0.0.0.0", "192.0.2.10"):
+                with self.assertRaisesRegex(ValueError, "only in OAuth mode"):
+                    worker_server(self.queue, self.config, 8731, events=self.events, host=host)
+            for host in ("", " ", "a b"):
+                with self.assertRaisesRegex(ValueError, "non-blank"):
+                    worker_server(self.queue, self.config, 8731, events=self.events, host=host)
+        self.config.oauth = Config.model_validate({
+            "workers": {"dot": {"oauth_subject": "test-dot"}},
+            "oauth": {"issuer": "https://login.example.com", "jwks_url": "https://login.example.com/jwks",
+                      "resource_url": "https://review.example.com/mcp"},
+        }).oauth
+        for host, extra in (("0.0.0.0", None), ("192.0.2.10", "192.0.2.10:8731"), ("2001:db8::1", "[2001:db8::1]:8731")):
+            server = worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host=host)
+            self.assertEqual(server._transport_options["host"], host)
+            allowed = server._transport_options["transport_security"].allowed_hosts
+            self.assertIn("review.example.com", allowed)
+            if extra:
+                self.assertIn(extra, allowed)
+            else:
+                self.assertNotIn("0.0.0.0:8731", allowed)
+        granted = AccessToken(token="t", client_id="dot", subject="dot", scopes=["bridge:worker"],
+                              expires_at=4102444800, resource="https://review.example.com/mcp")
+        with patch.object(OAuthVerifier, "verify_token", return_value=granted):
+            app = worker_server(self.queue, self.config, 8731, events=self.events, oauth=True, host="0.0.0.0").streamable_http_app()
+            async with app.router.lifespan_context(app):
+                for base, expected in (("http://attacker.example", 421), ("http://0.0.0.0:8731", 421), ("https://review.example.com", 400)):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url=base) as http:
+                        response = await http.post("/mcp", json={}, headers={"Authorization": "Bearer t"})
+                        self.assertEqual(response.status_code, expected, base)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
