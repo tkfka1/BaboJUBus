@@ -6,14 +6,16 @@ from urllib.parse import urlsplit
 
 import jwt
 from mcp.server.auth.provider import AccessToken
-from mcp.server.auth.settings import AuthSettings
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
+from starlette.responses import PlainTextResponse
 
 from ._identity import authenticated_worker
+from .auth_server import BuiltinAuthProvider
 from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
 from .dispatcher import Dispatcher
@@ -21,6 +23,7 @@ from .doorbell import Channel
 from .errors import BridgeRejection
 from .mcp_events import EventsMCPServer
 from .queue import Instruction, Queue, Result, Task
+from .web import Console
 
 
 DISPATCHER_INSTRUCTIONS = (
@@ -234,9 +237,29 @@ def worker_server(
     if host not in LOOPBACK_HOSTS and host not in WILDCARD_HOSTS:
         hosts.append(_host_header(host, port))
     scope = None
-    if oauth:
+    console = None
+    if oauth and config.auth_server:
+        builtin = config.auth_server
+        scope = builtin.scope
+        provider = BuiltinAuthProvider(queue._store, config)
+        settings = {
+            "auth_server_provider": provider,
+            "auth": AuthSettings(
+                issuer_url=builtin.public_url,
+                resource_server_url=AnyHttpUrl(builtin.resource_url),
+                required_scopes=[scope],
+                validate_token_resource=True,
+                client_registration_options=ClientRegistrationOptions(
+                    enabled=True, valid_scopes=[scope], default_scopes=[scope],
+                ),
+                revocation_options=RevocationOptions(enabled=True),
+            ),
+        }
+        hosts.append(urlsplit(builtin.public_url).netloc)
+        console = Console(provider, queue, config, hosts)
+    elif oauth:
         if not config.oauth:
-            raise ValueError("Configure the OAuth issuer and MCP resource URL in the bridge config.")
+            raise ValueError("Configure the OAuth issuer and MCP resource URL, or the built-in auth_server, in the bridge config.")
         scope = config.oauth.scope
         settings = {
             "token_verifier": OAuthVerifier(config),
@@ -262,6 +285,13 @@ def worker_server(
         ),
         **settings,
     )
+    @server.custom_route("/healthz", methods=["GET"])
+    async def healthz(_request) -> PlainTextResponse:
+        return PlainTextResponse("ok")
+
+    if console is not None:
+        for route in console.routes():
+            server.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if scope else None
 
     def worker_identity() -> str:

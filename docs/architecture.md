@@ -97,6 +97,8 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/mcp_events.py` | Authenticated MCP Events request adapter for catalog, subscribe, unsubscribe, and initialize/discover capability advertisement, wrapped inside the MCP SDK 2.3.0 streamable HTTP route. |
 | `babojubus/_subscriptions.py` | Subscription storage, verification, expiry, key rotation, fan-out, and retry policy. |
 | `babojubus/_webhook.py` | HTTPS destination validation, DNS pinning, signing, and outcomes for individual webhook posts. |
+| `babojubus/auth_server.py` | Built-in OAuth 2.1 authorization server provider: clients, pending requests, single-use codes, grants, hashed rotating tokens, owner sessions. |
+| `babojubus/web.py` | Owner web console: sign-in, OAuth consent, batch overview, connection management. |
 | `babojubus/server.py` | `MCPServer` dispatcher server, `EventsMCPServer` worker server, MCP `instructions`/annotations/schemas, bearer and OAuth verifiers. |
 | `babojubus/_storage.py` | SQLite schema, connection lifetime, and read/write transaction modes. |
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |

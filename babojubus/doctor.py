@@ -75,6 +75,15 @@ def diagnose(explicit: str | None) -> DoctorReport:
             check("OAUTH_CONFIGURED" if report["oauth_workers"] == report["workers"] else "OAUTH_PARTIAL")
         else:
             check("OAUTH_SUBJECT_MISSING", "failed")
+    elif config.auth_server:
+        report["oauth_workers"] = sorted(config.workers)
+        check("AUTH_SERVER_CONFIGURED")
+        try:
+            config.auth_server.owner_password()
+        except ValueError:
+            check("OWNER_PASSWORD_MISSING", "failed")
+        else:
+            check("OWNER_PASSWORD_PRESENT")
     else:
         check("OAUTH", "skipped")
 

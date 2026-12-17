@@ -174,13 +174,57 @@ class OAuth(BaseModel):
         return value
 
 
+def _is_loopback_http(url) -> bool:
+    return url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1")
+
+
+class AuthServer(BaseModel):
+    """Built-in OAuth 2.1 authorization server and owner web console."""
+
+    model_config = ConfigDict(extra="forbid")
+    public_url: str = Field(description="Public HTTPS origin, for example https://bridge.example.com.")
+    owner_password_env: str = Field(default="BABOJUBUS_OWNER_PASSWORD", pattern=r"^[A-Z_][A-Z0-9_]*$")
+    scope: str = Field(default="bridge:worker", pattern=r"^[a-zA-Z0-9:_.-]+$")
+    access_token_seconds: int = Field(default=3600, ge=300, le=86400)
+    refresh_token_seconds: int = Field(default=30 * 86400, ge=3600, le=180 * 86400)
+    session_seconds: int = Field(default=12 * 3600, ge=300, le=30 * 86400)
+    max_clients: int = Field(default=50, ge=1, le=1000)
+
+    @field_validator("public_url")
+    @classmethod
+    def validate_public_url(cls, value):
+        url = urlsplit(value)
+        if url.scheme != "https" and not _is_loopback_http(url):
+            raise ValueError("The public URL must use HTTPS (plain HTTP only for loopback testing).")
+        if not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ("", "/"):
+            raise ValueError("The public URL must be an origin without credentials, path, query or fragment.")
+        return f"{url.scheme}://{url.netloc}"
+
+    @property
+    def resource_url(self) -> str:
+        return f"{self.public_url}/mcp"
+
+    def owner_password(self, env: Mapping[str, str] | None = None) -> bytes:
+        value = (os.environ if env is None else env).get(self.owner_password_env, "")
+        if len(value) < 12:
+            raise ValueError(f"Set {self.owner_password_env} to an owner password of at least 12 characters.")
+        return value.encode("utf-8")
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     database: str = "state.sqlite3"
     workers: dict[str, Worker]
     smtp: Smtp | None = None
     oauth: OAuth | None = None
+    auth_server: AuthServer | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
+
+    @model_validator(mode="after")
+    def validate_auth_mode(self):
+        if self.oauth and self.auth_server:
+            raise ValueError("Configure either an external oauth issuer or the built-in auth_server, not both.")
+        return self
 
     @field_validator("workers")
     @classmethod
@@ -233,7 +277,7 @@ class Config(BaseModel):
         if field == "workers" and nested:
             field = "workers.<worker>"
             nested = nested[1:]
-        model = {"workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth}.get(field)
+        model = {"workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth, "auth_server": AuthServer}.get(field)
         if model is not None and nested and nested[0] in model.model_fields:
             return f"{field}.{nested[0]}"
         return str(field)

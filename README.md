@@ -91,7 +91,7 @@ JSON
 )
 ```
 
-Replace the placeholders with your OAuth provider details and your ChatGPT account's stable `sub` claim. Edit existing configs explicitly rather than overwriting them, and avoid shared directories or symlinked destinations. (`config.example.json` in the repo is a local bearer-token example for offline testing, not an OAuth template—see [Local bearer-token mode](docs/reference.md#local-bearer-token-mode-without-oauth--dot).)
+No OAuth provider? Use the worker's [built-in authorization server and owner console](docs/reference.md#built-in-authorization-server-and-console) instead of the `oauth` block. Otherwise, replace the placeholders with your OAuth provider details and your ChatGPT account's stable `sub` claim. Edit existing configs explicitly rather than overwriting them, and avoid shared directories or symlinked destinations. (`config.example.json` in the repo is a local bearer-token example for offline testing, not an OAuth template—see [Local bearer-token mode](docs/reference.md#local-bearer-token-mode-without-oauth--dot).)
 
 Start the worker in OAuth mode. It listens locally on `http://127.0.0.1:8731` (change with `--port`):
 

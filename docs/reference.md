@@ -33,6 +33,7 @@ Older versions defaulted bare commands to `./.babojubus/config.json`. Before upg
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
+| `auth_server` | Alternative to `oauth` | `null` | Built-in OAuth 2.1 authorization server and owner web console (`public_url`, optional `owner_password_env` defaulting to `"BABOJUBUS_OWNER_PASSWORD"`, `scope`, `access_token_seconds`, `refresh_token_seconds`, `session_seconds`, `max_clients`). Mutually exclusive with `oauth`. See [Built-in authorization server](#built-in-authorization-server-and-console). |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 
 Each entry under `workers.<worker_id>` accepts:
@@ -68,6 +69,36 @@ babojubus --config "$config" worker
 ```
 
 The worker listens on `http://127.0.0.1:8731/mcp` and requires `Authorization: Bearer <token>`.
+
+### Built-in authorization server and console
+
+Instead of running a separate OAuth provider, the worker can act as its own OAuth 2.1 authorization server. Replace the `oauth` block with:
+
+```json
+{
+  "auth_server": {"public_url": "https://bridge.example.com"},
+  "workers": {"personal-dot": {}}
+}
+```
+
+`public_url` is the public HTTPS origin of the reverse proxy (no path). The MCP resource is `<public_url>/mcp` and the issuer is `<public_url>`. Workers need no `oauth_subject`: the owner chooses the worker when approving a connection. Start the worker with the owner password in its environment:
+
+```sh
+export BABOJUBUS_OWNER_PASSWORD='<at least 12 characters>'
+babojubus --config "$config" worker --oauth --host 0.0.0.0
+```
+
+The worker then serves, next to `/mcp`:
+
+| Path | Purpose |
+| --- | --- |
+| `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/token`, `/revoke` | OAuth metadata, dynamic client registration, authorization code + PKCE (S256), token and refresh-token rotation, revocation (MCP SDK handlers). |
+| `/oauth/consent` | Owner approval page. The owner signs in, reviews the application and its redirect URI, and picks the worker the connection acts as. |
+| `/console` | Batch list and per-batch tasks, instructions, progress, results, and notification attempts. |
+| `/console/connections` | Connected applications per worker, with disconnect. |
+| `/healthz` | Unauthenticated liveness check returning `ok`. |
+
+Forward the whole origin (not only `/mcp`) to the worker. Access tokens are random, stored only as SHA-256 hashes, last `access_token_seconds` (default 1 hour), and come with a rotating refresh token (default 30 days). Disconnecting revokes all tokens for that connection. Console sessions use an HttpOnly, SameSite=Lax cookie (`Secure` on HTTPS), every form carries a CSRF token, cross-origin form posts are rejected, and ten failed sign-ins within 15 minutes pause sign-in for the worker process. Registration is open by design (ChatGPT registers dynamically), limited to `max_clients`, and grants nothing until the owner approves. Treat the owner password like the worker credentials: keep it out of `config.json`, shell history, and logs.
 
 ### Dot Mail (SMTP, recommended)
 
