@@ -18,6 +18,7 @@ from .doorbell import Channel, Doorbell
 from .manifest import create_manifest, load_approved_manifest
 from .prepare import GitSource, load_task_specs, prepare_task, prepare_tasks, require_private_workspace, save_workspace
 from .queue import Queue, Task
+from .remote import RemoteDispatcher
 from .server import dispatcher_server, worker_server
 
 
@@ -177,17 +178,24 @@ def main():
         else:
             config_path = Path(resolve_config_path(args.config))
         config = Config.load(config_path)
-        clock = time.time
-        store = _Store(config.database)
-        queue = Queue(store, config.lease_seconds, clock=clock)
-        events = EventSubscriptions(store, clock=clock)
+        if config.hub:
+            if args.command == "worker":
+                raise ValueError("This config points at a Hub; run the worker on the Hub instead.")
+            dispatcher = RemoteDispatcher(config.hub)
+        else:
+            clock = time.time
+            store = _Store(config.database)
+            queue = Queue(store, config.lease_seconds, clock=clock)
+            events = EventSubscriptions(store, clock=clock)
+            bell = Doorbell(store, config, clock=clock, events=events)
+            dispatcher = Dispatcher(queue, config, doorbell=bell)
         if args.command == "worker":
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535.")
-            worker_server(queue, config, args.port, events=events, oauth=args.oauth, host=args.host).run(transport="streamable-http")
+            worker_server(
+                queue, config, args.port, events=events, oauth=args.oauth, host=args.host, dispatcher=dispatcher,
+            ).run(transport="streamable-http")
         else:
-            bell = Doorbell(store, config, clock=clock, events=events)
-            dispatcher = Dispatcher(queue, config, doorbell=bell)
             if args.command == "dispatcher":
                 dispatcher_server(dispatcher).run(transport="stdio")
             elif args.command == "dispatch":

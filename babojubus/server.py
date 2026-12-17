@@ -20,6 +20,7 @@ from ._subscriptions import EventSubscriptions
 from .config import Config, oauth_workers, worker_tokens
 from .dispatcher import Dispatcher
 from .doorbell import Channel
+from .hub import NodeAPI
 from .errors import BridgeRejection
 from .mcp_events import EventsMCPServer
 from .queue import Instruction, Queue, Result, Task
@@ -226,7 +227,7 @@ def _host_header(host: str, port: int) -> str:
 
 def worker_server(
     queue: Queue, config: Config, port: int, *, events: EventSubscriptions, oauth: bool = False,
-    host: str = "127.0.0.1",
+    host: str = "127.0.0.1", dispatcher: Dispatcher | None = None,
 ) -> EventsMCPServer:
     if not host.strip() or any(c.isspace() for c in host):
         raise ValueError("Worker host must be a non-blank address without whitespace.")
@@ -289,6 +290,11 @@ def worker_server(
     async def healthz(_request) -> PlainTextResponse:
         return PlainTextResponse("ok")
 
+    if config.nodes:
+        if dispatcher is None:
+            raise ValueError("Serving registered nodes requires a dispatcher.")
+        for route in NodeAPI(queue._store, config, dispatcher, clock=queue._clock).routes():
+            server.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
     if console is not None:
         for route in console.routes():
             server.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)

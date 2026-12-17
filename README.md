@@ -133,6 +133,8 @@ Use the ChatGPT account owner's address as the SMTP sender and provide `BABOJUBU
 
 With either notification channel, Dot reads tasks through the OAuth-authenticated `/mcp` endpoint.
 
+Working from several machines? Run this worker once as a Hub and point each machine's CLI at it; see [Hub and nodes](docs/reference.md#hub-and-nodes).
+
 ## Connect a local coding agent (optional)
 
 ### Register the MCP dispatcher

@@ -99,6 +99,8 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/_webhook.py` | HTTPS destination validation, DNS pinning, signing, and outcomes for individual webhook posts. |
 | `babojubus/auth_server.py` | Built-in OAuth 2.1 authorization server provider: clients, pending requests, single-use codes, grants, hashed rotating tokens, owner sessions. |
 | `babojubus/web.py` | Owner web console: sign-in, OAuth consent, batch overview, connection management. |
+| `babojubus/hub.py` | Hub node API (`/node/v1`): node token authentication, per-node batch ownership, long-poll status. |
+| `babojubus/remote.py` | Node-side `RemoteDispatcher` with the same surface as `Dispatcher`, used when the config has `hub`. |
 | `babojubus/server.py` | `MCPServer` dispatcher server, `EventsMCPServer` worker server, MCP `instructions`/annotations/schemas, bearer and OAuth verifiers. |
 | `babojubus/_storage.py` | SQLite schema, connection lifetime, and read/write transaction modes. |
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |

@@ -211,26 +211,69 @@ class AuthServer(BaseModel):
         return value.encode("utf-8")
 
 
+class Node(BaseModel):
+    """An enrolled submitting environment (Hub side)."""
+
+    model_config = ConfigDict(extra="forbid")
+    token_env: str = Field(pattern=r"^[A-Z_][A-Z0-9_]*$")
+
+
+class Hub(BaseModel):
+    """Remote Hub connection (node side): dispatch through the Hub instead of a local queue."""
+
+    model_config = ConfigDict(extra="forbid")
+    url: str
+    token_env: str = Field(default="BABOJUBUS_NODE_TOKEN", pattern=r"^[A-Z_][A-Z0-9_]*$")
+    timeout_seconds: float = Field(default=30, ge=1, le=120)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value):
+        url = urlsplit(value)
+        if url.scheme != "https" and not _is_loopback_http(url):
+            raise ValueError("The Hub URL must use HTTPS (plain HTTP only for loopback testing).")
+        if not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ("", "/"):
+            raise ValueError("The Hub URL must be an origin without credentials, path, query or fragment.")
+        return f"{url.scheme}://{url.netloc}"
+
+    def token(self, env: Mapping[str, str] | None = None) -> str:
+        value = (os.environ if env is None else env).get(self.token_env, "")
+        if len(value) < 32 or not re.fullmatch(r"[A-Za-z0-9_~+./=-]+", value):
+            raise ValueError(f"Set {self.token_env} to the node token issued by the Hub operator (at least 32 characters).")
+        return value
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     database: str = "state.sqlite3"
-    workers: dict[str, Worker]
+    workers: dict[str, Worker] = Field(default_factory=dict)
     smtp: Smtp | None = None
     oauth: OAuth | None = None
     auth_server: AuthServer | None = None
+    nodes: dict[str, Node] = Field(default_factory=dict)
+    hub: Hub | None = None
     lease_seconds: int = Field(default=1800, ge=60, le=86400)
 
     @model_validator(mode="after")
     def validate_auth_mode(self):
         if self.oauth and self.auth_server:
             raise ValueError("Configure either an external oauth issuer or the built-in auth_server, not both.")
+        if self.hub:
+            if self.workers or self.smtp or self.oauth or self.auth_server or self.nodes:
+                raise ValueError("A node config with hub holds only hub settings; workers, notifications and nodes live on the Hub.")
+        elif not self.workers:
+            raise ValueError("Register at least one worker.")
+        for node_id in self.nodes:
+            identifier(node_id)
+        variables = [node.token_env for node in self.nodes.values()]
+        variables += [worker.token_env for worker in self.workers.values() if worker.token_env]
+        if len(variables) != len(set(variables)):
+            raise ValueError("Each node and worker needs its own token_env.")
         return self
 
     @field_validator("workers")
     @classmethod
     def validate_workers(cls, workers):
-        if not workers:
-            raise ValueError("Register at least one worker.")
         for worker_id in workers:
             identifier(worker_id)
         for name in ("token_env", "oauth_subject", "dot_email"):
@@ -277,7 +320,13 @@ class Config(BaseModel):
         if field == "workers" and nested:
             field = "workers.<worker>"
             nested = nested[1:]
-        model = {"workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth, "auth_server": AuthServer}.get(field)
+        if field == "nodes" and nested:
+            field = "nodes.<node>"
+            nested = nested[1:]
+        model = {
+            "workers.<worker>": Worker, "smtp": Smtp, "oauth": OAuth, "auth_server": AuthServer,
+            "nodes.<node>": Node, "hub": Hub,
+        }.get(field)
         if model is not None and nested and nested[0] in model.model_fields:
             return f"{field}.{nested[0]}"
         return str(field)
@@ -337,4 +386,23 @@ def worker_tokens(config: Config, selected: list[str] | None = None) -> list[Wor
         tokens.append(WorkerToken(worker_id, value.encode("ascii")))
     if len({token.value for token in tokens}) != len(tokens):
         raise ValueError("Worker bearer tokens must be unique.")
+    return tokens
+
+
+@dataclass(frozen=True)
+class NodeToken:
+    node_id: str
+    value: bytes
+
+
+def node_tokens(config: Config, env: Mapping[str, str] | None = None) -> list[NodeToken]:
+    env = os.environ if env is None else env
+    tokens = []
+    for node_id, node in config.nodes.items():
+        value = env.get(node.token_env, "")
+        if len(value) < 32 or not re.fullmatch(r"[A-Za-z0-9_~+./=-]+", value):
+            raise ValueError(f"Set {node.token_env} to a random node token of at least 32 characters.")
+        tokens.append(NodeToken(node_id, value.encode("ascii")))
+    if len({token.value for token in tokens}) != len(tokens):
+        raise ValueError("Node tokens must be unique.")
     return tokens

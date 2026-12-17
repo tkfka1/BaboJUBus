@@ -4,7 +4,7 @@ import stat
 from pathlib import Path
 from typing import Literal, TypedDict
 
-from .config import Config, oauth_workers, resolve_config_path, smtp_facts
+from .config import Config, node_tokens, oauth_workers, resolve_config_path, smtp_facts
 
 
 class _Check(TypedDict):
@@ -68,7 +68,24 @@ def diagnose(explicit: str | None) -> DoctorReport:
         return report
 
     check("CONFIG_VALID")
+    if config.hub:
+        check("HUB_CONFIGURED")
+        try:
+            config.hub.token()
+        except ValueError:
+            check("NODE_TOKEN_MISSING", "failed")
+        else:
+            check("NODE_TOKEN_PRESENT")
+        check("HUB_CONNECTIVITY", "skipped")
+        return report
     report["workers"] = sorted(config.workers)
+    if config.nodes:
+        try:
+            node_tokens(config)
+        except ValueError:
+            check("NODE_TOKENS_MISSING", "failed")
+        else:
+            check("NODE_TOKENS_PRESENT")
     if config.oauth:
         report["oauth_workers"] = sorted(worker.worker_id for worker in oauth_workers(config) if worker.subject)
         if report["oauth_workers"]:

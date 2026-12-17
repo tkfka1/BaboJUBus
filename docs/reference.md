@@ -34,6 +34,8 @@ Older versions defaulted bare commands to `./.babojubus/config.json`. Before upg
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
 | `auth_server` | Alternative to `oauth` | `null` | Built-in OAuth 2.1 authorization server and owner web console (`public_url`, optional `owner_password_env` defaulting to `"BABOJUBUS_OWNER_PASSWORD"`, `scope`, `access_token_seconds`, `refresh_token_seconds`, `session_seconds`, `max_clients`). Mutually exclusive with `oauth`. See [Built-in authorization server](#built-in-authorization-server-and-console). |
+| `nodes` | Hub only | `{}` | Map of node IDs to `{"token_env": "..."}`. Enrolled nodes may submit and follow their own batches through the [node API](#hub-and-nodes). |
+| `hub` | Node only | `null` | `{"url": "https://hub.example.com", "token_env": "BABOJUBUS_NODE_TOKEN", "timeout_seconds": 30}`. A node config holds only `hub` (plus optional `lease_seconds`/`database`, unused); dispatch, submit, status and the stdio dispatcher then talk to the Hub. |
 | `smtp` | For Dot Mail | `null` | Outbound SMTP settings (`host`, `port` default `465`, `implicit_tls` default `true`, `password_env_by_sender` map of sender email → env var name). |
 
 Each entry under `workers.<worker_id>` accepts:
@@ -99,6 +101,41 @@ The worker then serves, next to `/mcp`:
 | `/healthz` | Unauthenticated liveness check returning `ok`. |
 
 Forward the whole origin (not only `/mcp`) to the worker. Access tokens are random, stored only as SHA-256 hashes, last `access_token_seconds` (default 1 hour), and come with a rotating refresh token (default 30 days). Disconnecting revokes all tokens for that connection. Console sessions use an HttpOnly, SameSite=Lax cookie (`Secure` on HTTPS), every form carries a CSRF token, cross-origin form posts are rejected, and ten failed sign-ins within 15 minutes pause sign-in for the worker process. Registration is open by design (ChatGPT registers dynamically), limited to `max_clients`, and grants nothing until the owner approves. Treat the owner password like the worker credentials: keep it out of `config.json`, shell history, and logs.
+
+### Hub and nodes
+
+Run one worker as a **Hub** on an always-on host with a public HTTPS endpoint (typically with the [built-in authorization server](#built-in-authorization-server-and-console)). ChatGPT Dot connects to the Hub's `/mcp`. Every development machine is a **node**: it keeps `prepare`, `manifest` and approval local and sends only approved submissions to the Hub over outbound HTTPS. Nodes need no public endpoint, mail credentials or local queue, and can go offline after the Hub accepts a batch.
+
+Hub config (add to the worker config; each node gets its own random token, at least 32 characters, in the Hub environment):
+
+```json
+{
+  "auth_server": {"public_url": "https://bridge.example.com"},
+  "workers": {"personal-dot": {}},
+  "nodes": {"laptop": {"token_env": "BABOJUBUS_NODE_LAPTOP"}, "desktop": {"token_env": "BABOJUBUS_NODE_DESKTOP"}}
+}
+```
+
+Node config (the whole file):
+
+```json
+{"hub": {"url": "https://bridge.example.com", "token_env": "BABOJUBUS_NODE_TOKEN"}}
+```
+
+With `BABOJUBUS_NODE_TOKEN` set to that node's token, `dispatch`, `submit`, `status [--wait]`, and `dispatcher` (stdio MCP) behave as before but act on the Hub. `worker` refuses to start with a node config.
+
+The Hub serves the node API under `/node/v1` with `Authorization: Bearer <node token>`:
+
+| Method and path | Action |
+| --- | --- |
+| `GET /node/v1/whoami` | Node ID and registered workers. |
+| `POST /node/v1/batches` | `{"batch_id", "worker", "tasks", "channel"}`; same idempotency as `bridge_batch_send`. |
+| `GET /node/v1/batches/{batch_id}?wait=SECONDS` | Batch status; waits up to 50 seconds per request for terminal results (the CLI repeats for longer `--wait`). |
+| `POST /node/v1/batches/{batch_id}/ring` | `{"worker", "request_id", "channel"}`. |
+| `POST /node/v1/tasks/{task_id}/instructions` | `{"request_id", "instruction"}`. |
+| `POST /node/v1/tasks/{task_id}/reassign` | `{"request_id", "worker"}`. |
+
+Each batch belongs to the node that created it. Other nodes, and batches created directly on the Hub, return `UNKNOWN_BATCH` / `UNKNOWN_TASK`; reusing another owner's batch ID returns `BATCH_CONFLICT`. Use globally unique `request_id` values (for example UUIDs), because request IDs share one namespace on the Hub. Rotate or revoke a node by changing or removing its token variable and restarting the Hub. Transport failures surface as `HUB_UNREACHABLE`; retry with the same `batch_id` or `request_id`, or check status. Notifications (SMTP credentials, MCP Events) are configured and sent on the Hub.
 
 ### Dot Mail (SMTP, recommended)
 
