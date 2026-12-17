@@ -171,6 +171,10 @@ journalctl --user -u babojubus-worker.service -f
 systemctl --user disable --now babojubus-worker.service
 ```
 
+### Container
+
+The repository `Dockerfile` builds a worker image that runs as UID 10001 and starts `worker --oauth --host 0.0.0.0 --port 8731` with `BABOJUBUS_CONFIG=/data/config.json`. Mount a private directory owned by UID 10001 (mode `0700`) at `/data` with `config.json` (mode `0600`) and keep `database` relative so the SQLite file lives next to it. Pass the owner password or other secrets as environment variables, publish 8731 only to the reverse proxy or tunnel, and prefer `--read-only --cap-drop ALL --security-opt no-new-privileges`. `GET /healthz` backs the image health check. A dispatcher on the same host can share the queue by using the same `config.json` and database through the mounted directory.
+
 ### macOS and Windows
 
 - **macOS:** Register `babojubus worker --oauth` (using literal absolute launcher and `--config` paths) and your tunnel/proxy client as `launchd` user agents in `~/Library/LaunchAgents/` with `RunAtLoad` and `KeepAlive`.

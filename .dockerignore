@@ -1,0 +1,9 @@
+.git
+.venv
+build
+**/__pycache__
+*.egg-info
+.babojubus
+*.sqlite3*
+.env
+.env.*
