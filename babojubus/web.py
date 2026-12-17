@@ -24,13 +24,16 @@ from .errors import BridgeError
 from .queue import TERMINAL_STATES, Queue
 
 LOGIN_WINDOW_SECONDS = 900
-LOGIN_FAILURES = 10
+LOGIN_FAILURES = 10            # per client address
+LOGIN_FAILURES_GLOBAL = 200    # across all addresses (slows distributed guessing)
+MAX_TRACKED_ADDRESSES = 10000
 BATCH_LIMIT = 100
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
 }
 STYLE = """
 body{font:15px/1.5 system-ui,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
@@ -66,18 +69,34 @@ def _state(state: str) -> str:
 
 
 class _LoginLimiter:
+    """Failed sign-ins per client address, plus a high global ceiling (in-process)."""
+
     def __init__(self, clock: Callable[[], float]):
         self.clock = clock
-        self.failures: deque[float] = deque()
+        self.failures: dict[str, deque[float]] = {}
+        self.total: deque[float] = deque()
 
-    def blocked(self) -> bool:
+    def _trim(self, entries: deque[float]) -> None:
         cutoff = self.clock() - LOGIN_WINDOW_SECONDS
-        while self.failures and self.failures[0] < cutoff:
-            self.failures.popleft()
-        return len(self.failures) >= LOGIN_FAILURES
+        while entries and entries[0] < cutoff:
+            entries.popleft()
 
-    def fail(self) -> None:
-        self.failures.append(self.clock())
+    def blocked(self, address: str) -> bool:
+        self._trim(self.total)
+        entries = self.failures.get(address)
+        if entries is not None:
+            self._trim(entries)
+            if not entries:
+                del self.failures[address]
+        return len(self.total) >= LOGIN_FAILURES_GLOBAL or len(self.failures.get(address, ())) >= LOGIN_FAILURES
+
+    def fail(self, address: str) -> None:
+        now = self.clock()
+        self.total.append(now)
+        if address not in self.failures and len(self.failures) >= MAX_TRACKED_ADDRESSES:
+            for stale in [key for key, entries in self.failures.items() if not entries or entries[-1] < now - LOGIN_WINDOW_SECONDS]:
+                del self.failures[stale]
+        self.failures.setdefault(address, deque()).append(now)
 
 
 class Console:
@@ -95,6 +114,10 @@ class Console:
         self.secure = self.settings.public_url.startswith("https://")
         self.cookie = "__Host-babojubus" if self.secure else "babojubus"
         self.limiter = _LoginLimiter(clock)
+        self.client_ip_header = (self.settings.client_ip_header or "").lower() or None
+        self.headers = dict(SECURITY_HEADERS)
+        if self.secure:
+            self.headers["Strict-Transport-Security"] = "max-age=31536000"
 
     # -- plumbing --------------------------------------------------------------------------
     def routes(self) -> list[Route]:
@@ -123,7 +146,14 @@ class Console:
             f'<style>{STYLE}</style></head><body><header><strong>BaboJUBus</strong>{nav}</header>'
             f'<main><h1>{_e(title)}</h1>{body}</main></body></html>'
         )
-        return HTMLResponse(document, status_code=status, headers=SECURITY_HEADERS)
+        return HTMLResponse(document, status_code=status, headers=self.headers)
+
+    def _client_address(self, request: Request) -> str:
+        if self.client_ip_header:
+            value = request.headers.get(self.client_ip_header, "").split(",")[0].strip()
+            if value and len(value) <= 64:
+                return value
+        return request.client.host if request.client else "unknown"
 
     def _host_ok(self, request: Request) -> bool:
         return request.headers.get("host", "").lower() in self.allowed_hosts
@@ -149,7 +179,8 @@ class Console:
         form = None
         if post:
             form = await request.form()
-            if not self._origin_ok(request) or not compare_digest(str(form.get("csrf", "")), csrf):
+            supplied = str(form.get("csrf", "")).encode("utf-8")
+            if not self._origin_ok(request) or not compare_digest(supplied, csrf.encode("utf-8")):
                 return None, None, self._page("Request rejected", "<p>Invalid form token.</p>", status=403, csrf=csrf)
         return csrf, form, None
 
@@ -181,11 +212,12 @@ class Console:
         next_url = self._safe_next(str(form.get("next", "")))
         if not self._origin_ok(request):
             return self._login_form(next_url, "Request rejected.", 403)
-        if self.limiter.blocked():
+        address = self._client_address(request)
+        if self.limiter.blocked(address):
             return self._login_form(next_url, "Too many failed attempts. Try again later.", 429)
         supplied = str(form.get("password", "")).encode("utf-8")
         if not compare_digest(supplied, self.password):
-            self.limiter.fail()
+            self.limiter.fail(address)
             await asyncio.sleep(0.5)
             return self._login_form(next_url, "Incorrect password.", 401)
         session, _ = await asyncio.to_thread(self.provider.create_session)
@@ -240,22 +272,32 @@ class Console:
 
     # -- batches ---------------------------------------------------------------------------
     def _batch_rows(self) -> list[dict[str, Any]]:
-        terminal = tuple(TERMINAL_STATES)
-        marks = ",".join("?" * len(terminal))
-        store = self.queue._store
-        with store.transaction(read_only=True) as db:
-            rows = db.execute(
-                f"""SELECT b.id, b.created_at, COUNT(t.id) AS total,
-                       SUM(CASE WHEN t.state = 'queued' THEN 1 ELSE 0 END) AS queued,
-                       SUM(CASE WHEN t.state = 'claimed' THEN 1 ELSE 0 END) AS claimed,
-                       SUM(CASE WHEN t.state IN ({marks}) THEN 1 ELSE 0 END) AS done,
-                       {store.group_concat("t.worker")} AS workers,
-                       {store.group_concat(store.json_text("t.payload", "project"))} AS projects
-                   FROM batches b LEFT JOIN tasks t ON t.batch = b.id
-                   GROUP BY b.id ORDER BY b.created_at DESC, b.id LIMIT ?""",
-                (*terminal, BATCH_LIMIT),
+        # Aggregate in Python: payload JSON is parsed here, not by the database (portable, NUL-safe).
+        with self.queue._store.transaction(read_only=True) as db:
+            batches = db.execute(
+                "SELECT id, created_at FROM batches ORDER BY created_at DESC, id LIMIT ?", (BATCH_LIMIT,),
             ).fetchall()
-        return [dict(row) for row in rows]
+            ids = [row["id"] for row in batches]
+            tasks = db.execute(
+                f"SELECT batch, worker, state, payload FROM tasks WHERE batch IN ({','.join('?' * len(ids))})", ids,
+            ).fetchall() if ids else []
+        rows = {row["id"]: {"id": row["id"], "created_at": row["created_at"], "total": 0, "queued": 0, "claimed": 0,
+                            "done": 0, "workers": set(), "projects": set()} for row in batches}
+        for task in tasks:
+            row = rows[task["batch"]]
+            row["total"] += 1
+            row["queued"] += task["state"] == "queued"
+            row["claimed"] += task["state"] == "claimed"
+            row["done"] += task["state"] in TERMINAL_STATES
+            row["workers"].add(task["worker"])
+            try:
+                project = json.loads(task["payload"]).get("project")
+            except (ValueError, AttributeError):
+                project = None
+            if isinstance(project, str):
+                row["projects"].add(project)
+        return [{**row, "workers": ", ".join(sorted(row["workers"])), "projects": ", ".join(sorted(row["projects"]))}
+                for row in rows.values()]
 
     async def batches(self, request: Request) -> Response:
         csrf, _, denied = await self._guard(request)

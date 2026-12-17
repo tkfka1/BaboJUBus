@@ -18,20 +18,16 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from ._encoding import MAX_TASK_BYTES
-from ._storage import _Store
+from ._storage import DatabaseError, _Store
 from .config import Config, node_tokens
 from .dispatcher import Dispatcher
 from .errors import BridgeRejection, PublicBridgeError
-from .queue import TERMINAL_STATES, Instruction, Task
+from .queue import Instruction, Task
 
 API = "/node/v1"
 MAX_BODY = 6 * MAX_TASK_BYTES + 64 * 1024
 MAX_WAIT_SECONDS = 50
-NODE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS node_batches (
-    batch TEXT PRIMARY KEY, node TEXT NOT NULL, created_at INTEGER NOT NULL
-)
-"""
+MAX_WAITS_PER_NODE = 4
 _tasks = TypeAdapter(list[Task])
 _instruction = TypeAdapter(Instruction)
 _STATUS = {"UNKNOWN_BATCH": 404, "UNKNOWN_TASK": 404, "UNKNOWN_WORKER": 400}
@@ -51,7 +47,7 @@ class NodeAPI:
         self.tokens = node_tokens(config)
         if not self.tokens:
             raise ValueError("Register at least one node to serve the node API.")
-        store.setup(NODE_SCHEMA)
+        self._waits: dict[str, int] = {}
 
     def routes(self) -> list[Route]:
         return [
@@ -88,13 +84,22 @@ class NodeAPI:
                 return _error(400, "REJECTED", str(error))
             except ValidationError as error:
                 return _error(400, "INVALID_INPUT", error.errors(include_input=False, include_url=False)[0]["msg"])
+            except DatabaseError:
+                return _error(503, "STORAGE_UNAVAILABLE", "The Hub queue is temporarily unavailable; retry with the same IDs.")
             return JSONResponse(result, headers=_HEADERS)
         return endpoint
 
     @staticmethod
-    async def _body(request: Request) -> dict[str, Any]:
+    def _number(value: str, *, limit: int) -> int | None:
+        if not value or len(value) > 12 or not value.isascii() or not value.isdigit():
+            return None
+        number = int(value)
+        return number if number <= limit else None
+
+    @classmethod
+    async def _body(cls, request: Request) -> dict[str, Any]:
         length = request.headers.get("content-length")
-        if length and (not length.isdigit() or int(length) > MAX_BODY):
+        if length is not None and cls._number(length, limit=MAX_BODY) is None:
             raise BridgeRejection("Request body too large.")
         body = b""
         async for chunk in request.stream():
@@ -103,7 +108,7 @@ class NodeAPI:
                 raise BridgeRejection("Request body too large.")
         try:
             data = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             raise BridgeRejection("Expected a JSON object.") from None
         if not isinstance(data, dict):
             raise BridgeRejection("Expected a JSON object.")
@@ -117,17 +122,6 @@ class NodeAPI:
         return value
 
     # -- ownership -------------------------------------------------------------------------
-    def _claim_batch(self, batch: str, node: str) -> None:
-        with self.store.transaction() as db:
-            row = db.execute("SELECT node FROM node_batches WHERE batch = ?", (batch,)).fetchone()
-            if row:
-                if row["node"] != node:
-                    raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
-                return
-            if db.execute("SELECT 1 FROM batches WHERE id = ?", (batch,)).fetchone():
-                raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
-            db.execute("INSERT INTO node_batches VALUES (?, ?, ?)", (batch, node, int(self.clock())))
-
     def _owned_batch(self, batch: str, node: str) -> None:
         with self.store.transaction(read_only=True) as db:
             row = db.execute("SELECT node FROM node_batches WHERE batch = ?", (batch,)).fetchone()
@@ -151,26 +145,32 @@ class NodeAPI:
         batch_id, worker = self._text(data, "batch_id"), self._text(data, "worker")
         channel = self._text(data, "channel", default="auto")
         tasks = _tasks.validate_python(data.get("tasks"))
-        self.config.worker(worker)
-        await asyncio.to_thread(self._claim_batch, batch_id, node)
-        return await self.dispatcher.batch_send(batch_id, worker, tasks, channel=channel)  # type: ignore[arg-type]
+        # Ownership is recorded in the same transaction that creates the batch (Queue.enqueue).
+        return await self.dispatcher.batch_send(batch_id, worker, tasks, channel=channel, owner=node)  # type: ignore[arg-type]
 
     async def status(self, request: Request, node: str) -> dict[str, Any]:
         batch_id = request.path_params["batch_id"]
-        raw = request.query_params.get("wait", "0")
-        if not raw.isdigit():
+        wait = self._number(request.query_params.get("wait", "0"), limit=10**6)
+        if wait is None:
             raise BridgeRejection("wait must be zero or a positive number of seconds.")
         await asyncio.to_thread(self._owned_batch, batch_id, node)
-        deadline = time.monotonic() + min(int(raw), MAX_WAIT_SECONDS)
-        while True:
-            # Poll without holding a worker thread so long waits cannot starve queue calls.
-            status = await asyncio.to_thread(self.dispatcher.batch_status, batch_id)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
-                return status  # type: ignore[return-value]
-            if await request.is_disconnected():
-                return status  # type: ignore[return-value]
-            await asyncio.sleep(min(2, remaining))
+        wait = min(wait, MAX_WAIT_SECONDS)
+        if wait and self._waits.get(node, 0) >= MAX_WAITS_PER_NODE:
+            wait = 0
+        if wait:
+            self._waits[node] = self._waits.get(node, 0) + 1
+            try:
+                # Poll a read-only count; the full status (which also expires leases) runs once at the end.
+                deadline = time.monotonic() + wait
+                queue = self.dispatcher.queue
+                while await asyncio.to_thread(queue.pending, batch_id):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or await request.is_disconnected():
+                        break
+                    await asyncio.sleep(min(2, remaining))
+            finally:
+                self._waits[node] -= 1
+        return await asyncio.to_thread(self.dispatcher.batch_status, batch_id)  # type: ignore[return-value]
 
     async def ring(self, request: Request, node: str) -> dict[str, Any]:
         batch_id = request.path_params["batch_id"]

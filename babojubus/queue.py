@@ -325,7 +325,8 @@ class Queue:
         self.lease_seconds = lease_seconds
         self._clock = clock
 
-    def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str) -> str:
+    def enqueue(self, batch: str, worker: str, tasks: list[Task], channel: str, *, owner: str | None = None) -> str:
+        """Create (or replay) a batch. owner is the Hub node that submits it; None for local submissions."""
         identifier(batch)
         if not 1 <= len(tasks) <= Parallelism:
             raise BridgeRejection("A batch must contain 1–6 tasks.")
@@ -334,10 +335,15 @@ class Queue:
         with self._store.transaction() as db:
             now = int(self._clock())
             previous = db.execute("SELECT submission_hash FROM batches WHERE id = ?", (batch,)).fetchone()
+            claimed = db.execute("SELECT node FROM node_batches WHERE batch = ?", (batch,)).fetchone()
+            if (previous or claimed) and (claimed["node"] if claimed else None) != owner:
+                raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
             if previous and previous["submission_hash"] != fingerprint:
                 raise PublicBridgeError("BATCH_CONFLICT", "This batch ID was already used for a different submission.")
             if not previous:
                 db.execute("INSERT INTO batches VALUES (?, ?, ?)", (batch, fingerprint, now))
+                if owner is not None:
+                    db.execute("INSERT INTO node_batches (batch, node, created_at) VALUES (?, ?, ?)", (batch, owner, now))
                 db.executemany(
                     "INSERT INTO tasks(id, batch, worker, payload) VALUES (?, ?, ?, ?)",
                     [(f"{batch}:{index}", batch, worker, encoded(task))
@@ -406,6 +412,15 @@ class Queue:
         with self._store.transaction() as db:
             now = int(self._clock())
             return _Claims(db, now, self.lease_seconds).finish(worker, task_id, claim_token, revision, result)
+
+    def pending(self, batch: str) -> int:
+        """Count non-terminal tasks without expiring leases (read-only, for long polling)."""
+        terminal = tuple(TERMINAL_STATES)
+        with self._store.transaction(read_only=True) as db:
+            return db.execute(
+                f"SELECT COUNT(*) FROM tasks WHERE batch = ? AND state NOT IN ({','.join('?' * len(terminal))})",
+                (batch, *terminal),
+            ).fetchone()[0]
 
     def status(self, batch: str) -> BatchStatus:
         with self._store.transaction() as db:

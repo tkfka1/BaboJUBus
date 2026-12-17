@@ -77,12 +77,16 @@ jobs:
       - name: Check out
         uses: actions/checkout@v7
 
-      - name: Start PostgreSQL with TLS
+      - name: Start PostgreSQL with a verifiable TLS certificate
         run: |
-          docker run -d --name pg -p 127.0.0.1:5432:5432 \
+          mkdir -p "$RUNNER_TEMP/pg"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+            -keyout "$RUNNER_TEMP/pg/server.key" -out "$RUNNER_TEMP/pg/server.crt"
+          chmod 644 "$RUNNER_TEMP/pg/server.crt" "$RUNNER_TEMP/pg/server.key"
+          docker run -d --name pg -p 127.0.0.1:5432:5432 -v "$RUNNER_TEMP/pg:/certs:ro" \
             -e POSTGRES_PASSWORD=ci-only-password -e POSTGRES_INITDB_ARGS="--locale=C --encoding=UTF8" \
-            postgres:17 -c ssl=on \
-            -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+            --entrypoint bash postgres:17 -c 'cp /certs/server.* /tmp/ && chown postgres /tmp/server.key && chmod 600 /tmp/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/server.crt -c ssl_key_file=/tmp/server.key'
           for i in $(seq 1 30); do docker exec pg pg_isready -U postgres && break; sleep 2; done
 
       - name: Set up Python
@@ -96,5 +100,5 @@ jobs:
       - name: Test (SQLite and PostgreSQL)
         env:
           PGPASSWORD: ci-only-password
-          BABOJUBUS_TEST_POSTGRES_URL: postgresql://postgres@127.0.0.1:5432/postgres?sslmode=require
+          BABOJUBUS_TEST_POSTGRES_URL: postgresql://postgres@localhost:5432/postgres?sslmode=verify-full&sslrootcert=${{ runner.temp }}/pg/server.crt
         run: python -B -m unittest discover -s tests -v

@@ -6,6 +6,7 @@ requests to the configured Hub. Retries reuse batch_id / request_id exactly like
 local dispatcher, so a lost response can be repeated safely.
 """
 import asyncio
+import math
 import time
 from typing import Any
 from urllib.parse import quote
@@ -97,8 +98,13 @@ class RemoteDispatcher:
         deadline = time.monotonic() + wait
         path = f"/batches/{quote(batch_id, safe='')}"
         while True:
-            remaining = max(0, int(deadline - time.monotonic()))
+            remaining = max(0, math.ceil(deadline - time.monotonic()))
             step = min(remaining, HUB_WAIT_SECONDS)
+            started = time.monotonic()
             status = self._request("GET", path, params={"wait": step}, extra_timeout=step)
             if remaining <= step or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
                 return status
+            # A proxy or older Hub may answer before the requested wait; never spin.
+            early = step - (time.monotonic() - started)
+            if early > 0:
+                time.sleep(min(2.0, early, max(0.0, deadline - time.monotonic())))

@@ -27,11 +27,13 @@ class Dispatcher:
             raise BridgeRejection("Expected notification channel auto, events, smtp, or none.")
         self.config.worker(worker)
 
-    async def batch_send(self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel) -> BatchSubmission:
+    async def batch_send(
+        self, batch_id: str, worker: str, tasks: list[Task], *, channel: Channel, owner: str | None = None,
+    ) -> BatchSubmission:
         self._validate_destination(worker, channel)
         if any(not isinstance(task, Task) for task in tasks):
             raise BridgeRejection("Expected Task instances.")
-        notification_id = await asyncio.to_thread(self.queue.enqueue, batch_id, worker, tasks, channel)
+        notification_id = await asyncio.to_thread(self.queue.enqueue, batch_id, worker, tasks, channel, owner=owner)
         notification = await self.doorbell.deliver(notification_id)
         return {"batch_id": batch_id, "notification": notification}
 

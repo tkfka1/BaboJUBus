@@ -191,7 +191,12 @@ class AuthServer(BaseModel):
     access_token_seconds: int = Field(default=3600, ge=300, le=86400)
     refresh_token_seconds: int = Field(default=30 * 86400, ge=3600, le=180 * 86400)
     session_seconds: int = Field(default=12 * 3600, ge=300, le=30 * 86400)
+    grant_seconds: int = Field(default=90 * 86400, ge=86400, le=365 * 86400)
     max_clients: int = Field(default=50, ge=1, le=1000)
+    # Exact hostnames allowed in registered https redirect URIs (empty: any https host).
+    redirect_hosts: list[str] = Field(default_factory=list)
+    # Request header with the client address set by a trusted proxy (for sign-in rate limits).
+    client_ip_header: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,64}$")
 
     @field_validator("public_url")
     @classmethod
@@ -201,7 +206,32 @@ class AuthServer(BaseModel):
             raise ValueError("The public URL must use HTTPS (plain HTTP only for loopback testing).")
         if not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ("", "/"):
             raise ValueError("The public URL must be an origin without credentials, path, query or fragment.")
-        return f"{url.scheme}://{url.netloc}"
+        host = url.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        default = {"https": 443, "http": 80}[url.scheme]
+        return f"{url.scheme}://{host}" + (f":{url.port}" if url.port and url.port != default else "")
+
+    @field_validator("redirect_hosts")
+    @classmethod
+    def normalize_redirect_hosts(cls, hosts):
+        return [host.strip().lower().rstrip(".") for host in hosts if host.strip()]
+
+    def redirect_problem(self, uris: list[str]) -> str | None:
+        """Return why a client's redirect URIs are unacceptable, or None."""
+        if not uris:
+            return "Register at least one redirect URI."
+        for uri in uris:
+            url = urlsplit(uri)
+            if url.fragment or url.username or url.password:
+                return "Redirect URIs must not contain a fragment or credentials."
+            if url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost", "::1"):
+                continue
+            if url.scheme != "https" or not url.hostname:
+                return "Redirect URIs must use https (or http on loopback)."
+            if self.redirect_hosts and url.hostname.lower().rstrip(".") not in self.redirect_hosts:
+                return "This redirect host is not allowed by the bridge operator."
+        return None
 
     @property
     def resource_url(self) -> str:

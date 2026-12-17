@@ -1,7 +1,8 @@
 """Run the storage-backed suites against PostgreSQL.
 
 Set BABOJUBUS_TEST_POSTGRES_URL (for example
-postgresql://postgres@127.0.0.1:5432/postgres?sslmode=require with PGPASSWORD) to enable.
+postgresql://postgres@localhost:5432/postgres?sslmode=verify-full&sslrootcert=/path/ca.pem with
+PGPASSWORD) to enable.
 Each SQLite path a test would create maps to its own PostgreSQL schema, so reopening the
 "same file" reopens the same queue. Tests that inspect the SQLite file directly, patch
 sqlite3, or drive the CLI in a subprocess stay SQLite-only.
@@ -153,11 +154,38 @@ class PostgresStorageTests(unittest.TestCase):
         self.assertEqual(sorted(claim["task_id"] for claim in claims), [f"race:{i}" for i in range(1, 5)])
         self.assertEqual(len({claim["claim_token"] for claim in claims}), 4)
 
+    @unittest.skipUnless(URL and psycopg, "set BABOJUBUS_TEST_POSTGRES_URL to run PostgreSQL tests")
+    def test_dropped_idle_connections_are_replaced(self):
+        store = PostgresStore(os.path.join("/nonexistent", "stale.sqlite3"))
+        with store.transaction() as db:
+            db.execute("INSERT INTO batches VALUES (?, ?, ?)", ("s", "h", 1))
+        with psycopg.connect(URL, autocommit=True) as admin:
+            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                          "WHERE pid <> pg_backend_pid() AND application_name = '' AND datname = current_database()")
+        with store.transaction(read_only=True) as db:
+            self.assertEqual(db.execute("SELECT id FROM batches").fetchone()["id"], "s")
+
+    @unittest.skipUnless(URL and psycopg, "set BABOJUBUS_TEST_POSTGRES_URL to run PostgreSQL tests")
+    def test_nul_text_is_rejected_and_console_survives_escaped_nul(self):
+        from babojubus.errors import BridgeRejection
+        from babojubus.queue import Queue, Task
+        store = PostgresStore(os.path.join("/nonexistent", "nul.sqlite3"))
+        queue = Queue(store, 1800)
+        task = Task(project="p\x00q", role="reviewer", effort="high", instruction="Check.", allowed_paths=["a"], artifacts={"a": "x"})
+        queue.enqueue("nul", "dot", [task], "none")  # stored as JSON with an escaped \u0000
+        claim = queue.claim("dot", 1, "nul")[0]
+        with self.assertRaises(BridgeRejection):
+            queue.progress("dot", claim["task_id"], claim["claim_token"], "bad \x00 progress")
+        from babojubus.web import Console
+        rows = Console._batch_rows(type("C", (), {"queue": queue})())
+        self.assertEqual(rows[0]["projects"], "p\x00q")
+
     def test_url_rules(self):
         from babojubus._storage import validate_database_url
         validate_database_url("postgresql://bridge@db.example:5432/bridge?sslmode=verify-full")
-        for bad in ("postgresql://bridge:secret@db.example/bridge", "postgresql://db.example/",
-                    "postgresql://bridge@db.example/bridge?sslmode=disable"):
+        validate_database_url("postgresql://bridge@db.example:5432/bridge?sslmode=verify-ca")
+        for bad in ("postgresql://bridge:secret@db.example/bridge?sslmode=verify-full", "postgresql://db.example/",
+                    "postgresql://bridge@db.example/bridge?sslmode=disable", "postgresql://bridge@db.example/bridge"):
             with self.assertRaises(ValueError):
                 validate_database_url(bad)
 

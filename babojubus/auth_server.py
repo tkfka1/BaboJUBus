@@ -18,6 +18,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     RefreshToken,
     RegistrationError,
     TokenError,
@@ -57,6 +58,12 @@ CREATE TABLE IF NOT EXISTS owner_sessions (
 REQUEST_SECONDS = 600
 CODE_SECONDS = 300
 LAST_USED_GRANULARITY = 60
+# A client with no grant and no pending request may be evicted after this long.
+UNUSED_CLIENT_SECONDS = 3600
+MAX_PENDING_REQUESTS = 100
+MAX_PENDING_PER_CLIENT = 10
+# A rotated refresh token may be presented again this long (lost response); later reuse revokes the grant.
+REFRESH_GRACE_SECONDS = 60
 
 
 def _hash(value: str) -> str:
@@ -93,6 +100,7 @@ class BuiltinAuthProvider:
         self.workers = tuple(config.workers)
         self.clock = clock
         store.setup(AUTH_SCHEMA)
+        store.add_column("oauth_tokens", "rotated_at", "INTEGER")
 
     # -- helpers ---------------------------------------------------------------------------
     def _now(self) -> int:
@@ -110,6 +118,21 @@ class BuiltinAuthProvider:
             "DELETE FROM oauth_grants WHERE NOT EXISTS (SELECT 1 FROM oauth_tokens WHERE grant_id = oauth_grants.id)"
             " AND created_at <= ?", (now - CODE_SECONDS,),
         )
+
+    def _evict_unused_client(self, db, now: int) -> bool:
+        row = db.execute(
+            """SELECT c.client_id FROM oauth_clients c
+               WHERE c.created_at <= ?
+                 AND NOT EXISTS (SELECT 1 FROM oauth_grants g WHERE g.client_id = c.client_id)
+                 AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.client_id = c.client_id)
+                 AND NOT EXISTS (SELECT 1 FROM oauth_codes k WHERE k.client_id = c.client_id)
+               ORDER BY c.created_at, c.client_id LIMIT 1""",
+            (now - UNUSED_CLIENT_SECONDS,),
+        ).fetchone()
+        if row is None:
+            return False
+        db.execute("DELETE FROM oauth_clients WHERE client_id = ?", (row["client_id"],))
+        return True
 
     def _issue(self, db, grant_id: str, scopes: list[str], now: int) -> OAuthToken:
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
@@ -135,35 +158,55 @@ class BuiltinAuthProvider:
         scopes = set((client_info.scope or "").split()) - {""}
         if scopes - {self.settings.scope}:
             raise RegistrationError("invalid_client_metadata", f"Only the {self.settings.scope} scope is available.")
+        problem = self.settings.redirect_problem([str(uri) for uri in client_info.redirect_uris or []])
+        if problem:
+            raise RegistrationError("invalid_redirect_uri", problem)
         client_info.scope = self.settings.scope
 
-        def save():
+        def save() -> bool:
+            # SDK errors are frozen dataclasses and cannot pass through the transaction
+            # context manager; report the outcome and raise after the transaction ends.
             with self.store.transaction() as db:
-                self._cleanup(db, self._now())
+                now = self._now()
+                self._cleanup(db, now)
                 count = db.execute("SELECT COUNT(*) FROM oauth_clients").fetchone()[0]
-                if count >= self.settings.max_clients:
-                    raise RegistrationError("invalid_client_metadata", "Client registration limit reached.")
+                if count >= self.settings.max_clients and not self._evict_unused_client(db, now):
+                    return False
                 db.execute(
                     "INSERT INTO oauth_clients (client_id, info, created_at) VALUES (?, ?, ?)",
-                    (client_info.client_id, client_info.model_dump_json(), self._now()),
+                    (client_info.client_id, client_info.model_dump_json(), now),
                 )
-        await self._run(save)
+                return True
+        if not await self._run(save):
+            raise RegistrationError("invalid_client_metadata", "Client registration limit reached. Disconnect unused applications.")
 
     # -- authorization ---------------------------------------------------------------------
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        if params.resource is not None and params.resource.rstrip("/") != self.settings.resource_url:
+            raise AuthorizeError("invalid_target", "Unknown resource.")
+        if not params.code_challenge:
+            raise AuthorizeError("invalid_request", "code_challenge is required.")
+        if len(params.state or "") > 512:
+            raise AuthorizeError("invalid_request", "state is too long.")
         request_id = secrets.token_urlsafe(24)
         scopes = params.scopes or [self.settings.scope]
         stored = params.model_copy(update={"scopes": scopes})
 
-        def save():
+        def save() -> bool:
             with self.store.transaction() as db:
                 now = self._now()
                 self._cleanup(db, now)
+                total = db.execute("SELECT COUNT(*) FROM oauth_requests").fetchone()[0]
+                mine = db.execute("SELECT COUNT(*) FROM oauth_requests WHERE client_id = ?", (client.client_id,)).fetchone()[0]
+                if total >= MAX_PENDING_REQUESTS or mine >= MAX_PENDING_PER_CLIENT:
+                    return False
                 db.execute(
                     "INSERT INTO oauth_requests (id, client_id, params, created_at) VALUES (?, ?, ?, ?)",
                     (_hash(request_id), client.client_id, stored.model_dump_json(), now),
                 )
-        await self._run(save)
+                return True
+        if not await self._run(save):
+            raise AuthorizeError("temporarily_unavailable", "Too many pending authorization requests; try again later.")
         return f"{self.settings.public_url}/oauth/consent?request={request_id}"
 
     def pending(self, request_id: str) -> PendingRequest | None:
@@ -225,7 +268,7 @@ class BuiltinAuthProvider:
         )
 
     async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
-        def exchange():
+        def exchange() -> OAuthToken | None:
             with self.store.transaction() as db:
                 now = self._now()
                 row = db.execute(
@@ -233,22 +276,26 @@ class BuiltinAuthProvider:
                     (_hash(authorization_code.code), client.client_id, now),
                 ).fetchone()
                 if not row:
-                    raise TokenError("invalid_grant", "authorization code does not exist")
+                    return None
                 grant_id = secrets.token_urlsafe(16)
                 db.execute(
                     "INSERT INTO oauth_grants (id, client_id, worker, scopes, created_at) VALUES (?, ?, ?, ?, ?)",
                     (grant_id, client.client_id, row["worker"], " ".join(authorization_code.scopes), now),
                 )
                 return self._issue(db, grant_id, authorization_code.scopes, now)
-        return await self._run(exchange)
+        tokens = await self._run(exchange)
+        if tokens is None:
+            raise TokenError("invalid_grant", "authorization code does not exist")
+        return tokens
 
     # -- tokens ----------------------------------------------------------------------------
     def _token_row(self, db, token: str, kind: str):
+        now = self._now()
         return db.execute(
-            """SELECT t.grant_id, t.expires_at, g.client_id, g.worker, g.scopes, g.last_used_at
+            """SELECT t.grant_id, t.expires_at, t.rotated_at, g.client_id, g.worker, g.scopes, g.last_used_at
                FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
-               WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > ?""",
-            (_hash(token), kind, self._now()),
+               WHERE t.token_hash = ? AND t.kind = ? AND t.expires_at > ? AND g.created_at > ?""",
+            (_hash(token), kind, now, now - self.settings.grant_seconds),
         ).fetchone()
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
@@ -264,18 +311,28 @@ class BuiltinAuthProvider:
         )
 
     async def exchange_refresh_token(self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
-        def rotate():
+        def rotate() -> OAuthToken | None:
             with self.store.transaction() as db:
                 now = self._now()
                 row = db.execute(
-                    "DELETE FROM oauth_tokens WHERE token_hash = ? AND kind = 'refresh' AND expires_at > ? RETURNING grant_id",
-                    (_hash(refresh_token.token), now),
+                    """SELECT t.grant_id, t.rotated_at, g.scopes FROM oauth_tokens t JOIN oauth_grants g ON g.id = t.grant_id
+                       WHERE t.token_hash = ? AND t.kind = 'refresh' AND t.expires_at > ? AND g.client_id = ?""",
+                    (_hash(refresh_token.token), now, client.client_id),
                 ).fetchone()
                 if not row:
-                    raise TokenError("invalid_grant", "refresh token does not exist")
-                db.execute("DELETE FROM oauth_tokens WHERE grant_id = ? AND kind = 'access'", (row["grant_id"],))
-                return self._issue(db, row["grant_id"], scopes, now)
-        return await self._run(rotate)
+                    return None
+                if row["rotated_at"] is not None and now - row["rotated_at"] > REFRESH_GRACE_SECONDS:
+                    # Reuse of an already rotated token: assume it leaked and end the connection.
+                    db.execute("DELETE FROM oauth_grants WHERE id = ?", (row["grant_id"],))
+                    return None
+                if row["rotated_at"] is None:
+                    db.execute("UPDATE oauth_tokens SET rotated_at = ? WHERE token_hash = ?", (now, _hash(refresh_token.token)))
+                granted = row["scopes"].split()
+                return self._issue(db, row["grant_id"], [scope for scope in scopes if scope in granted] or granted, now)
+        tokens = await self._run(rotate)
+        if tokens is None:
+            raise TokenError("invalid_grant", "refresh token does not exist")
+        return tokens
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         if len(token) > 512:

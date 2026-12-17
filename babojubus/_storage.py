@@ -10,6 +10,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 try:  # Optional: pip install "babojubus[postgres]"
     import psycopg
+    import psycopg.conninfo
 except ImportError:  # pragma: no cover - exercised only without the extra
     psycopg = None
 
@@ -51,6 +52,9 @@ CREATE TABLE IF NOT EXISTS event_verifications (
 );
 CREATE INDEX IF NOT EXISTS event_verifications_owner ON event_verifications(worker, subscription_id);
 CREATE INDEX IF NOT EXISTS event_verifications_age ON event_verifications(created_at);
+CREATE TABLE IF NOT EXISTS node_batches (
+    batch TEXT PRIMARY KEY, node TEXT NOT NULL, created_at INTEGER NOT NULL
+);
 """
 
 # SQLite orders tasks and notifications by their implicit rowid. PostgreSQL has no rowid,
@@ -60,6 +64,12 @@ _ROWID_TABLES = ("tasks", "notifications")
 # BEGIN IMMEDIATE serializes SQLite writers (claims, lease expiry, notification reservations).
 _WRITE_LOCK = 0x6261626F6A7562  # "babojub"
 _POOL_SIZE = 4
+# Upper bound on simultaneous PostgreSQL connections from one process (the role allows 8).
+_MAX_CONNECTIONS = 6
+_ACQUIRE_SECONDS = 30
+_LOCK_TIMEOUT = "15s"
+_STATEMENT_TIMEOUT = "30s"
+_FORBIDDEN_URL_PARAMETERS = ("password", "passfile", "sslpassword")
 
 if psycopg is not None:
     DatabaseError: tuple[type[BaseException], ...] = (sqlite3.Error, psycopg.Error)
@@ -75,10 +85,15 @@ def validate_database_url(value: str) -> str:
     url = urlsplit(value)
     if not url.hostname or not url.path.strip("/") or url.fragment:
         raise ValueError("A PostgreSQL database URL needs a host and database name: postgresql://user@host:5432/name.")
-    if url.password:
+    parameters = parse_qsl(url.query, keep_blank_values=True)
+    names = [name.lower() for name, _ in parameters]
+    if url.password or any(name in _FORBIDDEN_URL_PARAMETERS for name in names):
         raise ValueError("Keep the PostgreSQL password out of config.json; set PGPASSWORD (or a libpq .pgpass) instead.")
-    if dict(parse_qsl(url.query)).get("sslmode", "verify-full") in ("disable", "allow", "prefer"):
-        raise ValueError("Use sslmode=require, verify-ca or verify-full for PostgreSQL.")
+    modes = [mode for name, mode in parameters if name.lower() == "sslmode"]
+    if len(modes) != 1 or modes[0] not in ("verify-ca", "verify-full"):
+        raise ValueError("Set exactly one sslmode=verify-full (or verify-ca) in the PostgreSQL URL.")
+    if "hostaddr" in names:
+        raise ValueError("Use host, not hostaddr, so the server certificate can be verified.")
     return value
 
 
@@ -143,14 +158,23 @@ class _PostgresConnection:
     def _sql(sql: str) -> str:
         return sql.replace("%", "%%").replace("?", "%s")
 
+    @staticmethod
+    def _values(parameters: Sequence[Any]) -> tuple[Any, ...]:
+        values = tuple(parameters)
+        if any(isinstance(value, str) and "\x00" in value for value in values):
+            # PostgreSQL text cannot hold NUL; refuse it the same way for every caller.
+            from .errors import BridgeRejection
+            raise BridgeRejection("Text must not contain NUL characters.")
+        return values
+
     def execute(self, sql: str, parameters: Sequence[Any] = ()) -> _Cursor:
         cursor = self._connection.cursor()
-        cursor.execute(self._sql(sql), tuple(parameters))
+        cursor.execute(self._sql(sql), self._values(parameters))
         return _Cursor(cursor)
 
     def executemany(self, sql: str, rows: Sequence[Sequence[Any]]) -> None:
         with self._connection.cursor() as cursor:
-            cursor.executemany(self._sql(sql), [tuple(row) for row in rows])
+            cursor.executemany(self._sql(sql), [self._values(row) for row in rows])
 
 
 class _Postgres:
@@ -160,19 +184,24 @@ class _Postgres:
         self.url = validate_database_url(url)
         self._idle: list[Any] = []
         self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
 
     def _open(self):
-        connection = psycopg.connect(self.url, autocommit=False, connect_timeout=10, cursor_factory=psycopg.ClientCursor)
-        return connection
+        # Keep any options from the URL (for example a search_path) and add a server-side guard.
+        existing = psycopg.conninfo.conninfo_to_dict(self.url).get("options") or ""
+        options = f"{existing} -c idle_in_transaction_session_timeout=60s".strip()
+        return psycopg.connect(
+            self.url, autocommit=False, connect_timeout=10, cursor_factory=psycopg.ClientCursor, options=options,
+        )
 
-    def _acquire(self):
+    def _pooled(self):
         with self._lock:
             while self._idle:
                 connection = self._idle.pop()
                 if not connection.closed and connection.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
                     return connection
                 connection.close()
-        return self._open()
+        return None
 
     def _release(self, connection, healthy: bool) -> None:
         if healthy and not connection.closed and connection.info.transaction_status == psycopg.pq.TransactionStatus.IDLE:
@@ -182,28 +211,54 @@ class _Postgres:
                     return
         connection.close()
 
+    def _begin(self, connection, read_only: bool) -> _PostgresConnection:
+        wrapper = _PostgresConnection(connection)
+        if read_only:
+            # One snapshot for the whole read, taken before callers sample the clock.
+            wrapper.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        wrapper.execute(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}'")
+        wrapper.execute(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT}'")
+        if read_only:
+            wrapper.execute("SELECT 1").fetchone()
+        else:
+            wrapper.execute("SELECT pg_advisory_xact_lock(?)", (_WRITE_LOCK,))
+        return wrapper
+
+    def _start(self, read_only: bool):
+        """Begin on a pooled connection, replacing it once if the server dropped it while idle."""
+        connection = self._pooled()
+        if connection is not None:
+            try:
+                return connection, self._begin(connection, read_only)
+            except psycopg.OperationalError:
+                connection.close()
+        connection = self._open()
+        try:
+            return connection, self._begin(connection, read_only)
+        except BaseException:
+            connection.close()
+            raise
+
     @contextmanager
     def transaction(self, *, read_only: bool) -> Iterator[_PostgresConnection]:
-        connection = self._acquire()
-        healthy = False
+        if not self._slots.acquire(timeout=_ACQUIRE_SECONDS):
+            raise psycopg.OperationalError("Timed out waiting for a database connection.")
         try:
-            wrapper = _PostgresConnection(connection)
-            if read_only:
-                # One snapshot for the whole read, taken before callers sample the clock.
-                wrapper.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-                wrapper.execute("SELECT 1").fetchone()
-            else:
-                wrapper.execute("SELECT pg_advisory_xact_lock(?)", (_WRITE_LOCK,))
+            connection, wrapper = self._start(read_only)
+            healthy = False
             try:
-                yield wrapper
-            except BaseException:
-                connection.rollback()
+                try:
+                    yield wrapper
+                except BaseException:
+                    connection.rollback()
+                    healthy = True
+                    raise
+                connection.commit()
                 healthy = True
-                raise
-            connection.commit()
-            healthy = True
+            finally:
+                self._release(connection, healthy)
         finally:
-            self._release(connection, healthy)
+            self._slots.release()
 
     def setup(self, script: str) -> None:
         with self.transaction(read_only=False) as db:
@@ -239,13 +294,25 @@ class _Store:
         finally:
             db.close()
 
-    def group_concat(self, expression: str) -> str:
-        return f"string_agg(DISTINCT {expression}, ',')" if self.postgres else f"GROUP_CONCAT(DISTINCT {expression})"
-
-    def json_text(self, column: str, key: str) -> str:
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
-            raise ValueError("Unsupported JSON key.")
-        return f"({column}::json ->> '{key}')" if self.postgres else f"json_extract({column}, '$.{key}')"
+    def add_column(self, table: str, column: str, kind: str) -> None:
+        """Add a nullable column to an existing table if it is missing (simple forward migration)."""
+        for name in (table, column):
+            if not re.fullmatch(r"[a-z_][a-z0-9_]*", name):
+                raise ValueError("Unsupported identifier.")
+        if kind not in ("INTEGER", "TEXT"):
+            raise ValueError("Unsupported column type.")
+        if self._postgres is not None:
+            with self._postgres.transaction(read_only=False) as db:
+                db.execute(_postgres_ddl(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}"))
+            return
+        db = self._connect()
+        try:
+            with db:
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        finally:
+            db.close()
 
     def _connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._database, timeout=5)

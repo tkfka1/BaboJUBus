@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from babojubus import auth_server
 from babojubus._storage import _Store
 from babojubus._subscriptions import EventSubscriptions
 from babojubus.config import Config
@@ -72,15 +73,16 @@ class BuiltinAuthTests(unittest.IsolatedAsyncioTestCase):
         consent_path = consent_url[len(PUBLIC):]
 
         redirected = await http.get(consent_path)
-        self.assertEqual(redirected.status_code, 303)
-        self.assertTrue(redirected.headers["location"].startswith("/console/login?next="))
-        bad = await http.post("/console/login", data={"password": "wrong", "next": consent_path})
-        self.assertEqual(bad.status_code, 401)
-        signed_in = await http.post("/console/login", data={"password": PASSWORD, "next": consent_path})
-        self.assertEqual(signed_in.status_code, 303)
-        self.assertEqual(signed_in.headers["location"], consent_path)
-        self.assertIn("httponly", signed_in.headers["set-cookie"].lower())
-        self.assertIn("secure", signed_in.headers["set-cookie"].lower())
+        if redirected.status_code != 200:
+            self.assertEqual(redirected.status_code, 303)
+            self.assertTrue(redirected.headers["location"].startswith("/console/login?next="))
+            bad = await http.post("/console/login", data={"password": "wrong", "next": consent_path})
+            self.assertEqual(bad.status_code, 401)
+            signed_in = await http.post("/console/login", data={"password": PASSWORD, "next": consent_path})
+            self.assertEqual(signed_in.status_code, 303)
+            self.assertEqual(signed_in.headers["location"], consent_path)
+            self.assertIn("httponly", signed_in.headers["set-cookie"].lower())
+            self.assertIn("secure", signed_in.headers["set-cookie"].lower())
 
         page = await http.get(consent_path)
         self.assertEqual(page.status_code, 200)
@@ -144,23 +146,32 @@ class BuiltinAuthTests(unittest.IsolatedAsyncioTestCase):
             claimed = claim.json()["result"]["structuredContent"]["tasks"]
             self.assertEqual([task["batch_id"] for task in claimed], ["b1"])
 
-            refreshed = await http.post("/token", data={
-                "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id,
-            })
-            self.assertEqual(refreshed.status_code, 200, refreshed.text)
-            self.assertEqual((await self.mcp(http, tokens["access_token"])).status_code, 401)
-            self.assertEqual((await self.mcp(http, refreshed.json()["access_token"])).status_code, 200)
-            reused = await http.post("/token", data={
-                "grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id,
-            })
-            self.assertEqual(reused.status_code, 400)
+            def refresh(token):
+                return http.post("/token", data={"grant_type": "refresh_token", "refresh_token": token, "client_id": client_id})
 
+            refreshed = await refresh(tokens["refresh_token"])
+            self.assertEqual(refreshed.status_code, 200, refreshed.text)
+            # The previous access token stays valid until it expires; the new one works too.
+            self.assertEqual((await self.mcp(http, tokens["access_token"])).status_code, 200)
+            self.assertEqual((await self.mcp(http, refreshed.json()["access_token"])).status_code, 200)
+            # A lost refresh response can be retried with the old refresh token inside the grace window.
+            retried = await refresh(tokens["refresh_token"])
+            self.assertEqual(retried.status_code, 200, retried.text)
+            # Reuse after the grace window is treated as a leak: the whole connection ends.
+            with patch.object(auth_server, "REFRESH_GRACE_SECONDS", -1):
+                self.assertEqual((await refresh(tokens["refresh_token"])).status_code, 400)
+            for token in (refreshed.json(), retried.json(), tokens):
+                self.assertEqual((await self.mcp(http, token["access_token"])).status_code, 401)
+            self.assertEqual((await refresh(retried.json()["refresh_token"])).status_code, 400)
+
+            client_id, tokens = await self.connect(http)
             page = await http.get("/console/connections")
             self.assertIn("ChatGPT", page.text)
             grant = re.search(r'name="grant" value="([^"]+)"', page.text).group(1)
             revoked = await http.post("/console/connections/revoke", data={"csrf": csrf_of(page.text), "grant": grant})
             self.assertEqual(revoked.status_code, 303)
-            self.assertEqual((await self.mcp(http, refreshed.json()["access_token"])).status_code, 401)
+            self.assertEqual((await self.mcp(http, tokens["access_token"])).status_code, 401)
+            self.assertEqual((await refresh(tokens["refresh_token"])).status_code, 400)
 
     async def test_console_pages_and_guards(self):
         app = self.app()
