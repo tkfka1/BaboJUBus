@@ -92,9 +92,7 @@ class BuiltinAuthProvider:
         self.settings: AuthServer = config.auth_server
         self.workers = tuple(config.workers)
         self.clock = clock
-        with store.transaction() as db:
-            for statement in _statements(AUTH_SCHEMA):
-                db.execute(statement)
+        store.setup(AUTH_SCHEMA)
 
     # -- helpers ---------------------------------------------------------------------------
     def _now(self) -> int:
@@ -354,7 +352,3 @@ class BuiltinAuthProvider:
         if session:
             with self.store.transaction() as db:
                 db.execute("DELETE FROM owner_sessions WHERE id_hash = ?", (_hash(session),))
-
-
-def _statements(script: str) -> list[str]:
-    return [statement.strip() for statement in script.split(";") if statement.strip()]

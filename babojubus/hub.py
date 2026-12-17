@@ -51,8 +51,7 @@ class NodeAPI:
         self.tokens = node_tokens(config)
         if not self.tokens:
             raise ValueError("Register at least one node to serve the node API.")
-        with store.transaction() as db:
-            db.execute(NODE_SCHEMA)
+        store.setup(NODE_SCHEMA)
 
     def routes(self) -> list[Route]:
         return [

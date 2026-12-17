@@ -1,7 +1,6 @@
 import asyncio
 import os
 import smtplib
-import sqlite3
 import ssl
 import sys
 from email.message import EmailMessage
@@ -10,7 +9,7 @@ from typing import Literal, Protocol
 from . import _notifications
 from ._delivery import EventOutcome, Notice, Outcome
 from ._notifications import DeliveryReceipt as DeliveryReceipt
-from ._storage import _Store
+from ._storage import DatabaseError, _Store
 from ._subscriptions import EventSubscriptions
 from ._webhook import Clock, PreparedEvent
 from .config import Config, SmtpFacts, Worker, smtp_facts
@@ -97,7 +96,7 @@ class Doorbell:
     def _smtp_outcome(self, mail: SmtpFacts, notice: Notice) -> Outcome:
         try:
             return self._send_smtp(mail, notice)
-        except sqlite3.Error:
+        except DatabaseError:
             raise
         except Exception as error:
             return Outcome("uncertain", type(error).__name__)
@@ -136,9 +135,9 @@ class Doorbell:
                 pending = sys.exception()
                 try:
                     client.close()
-                except sqlite3.Error:
+                except DatabaseError:
                     raise
                 except Exception:
-                    if not isinstance(pending, (sqlite3.Error, asyncio.CancelledError)):
+                    if not isinstance(pending, (*DatabaseError, asyncio.CancelledError)):
                         raise
         return Outcome("accepted", "SMTP accepted the message. Check task claim status separately.")

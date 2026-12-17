@@ -1,14 +1,13 @@
 import argparse
 import asyncio
 import json
-import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import get_args
 
-from ._storage import _Store
+from ._storage import DatabaseError, _Store
 from ._subscriptions import EventSubscriptions
 from .config import Config, resolve_config_path
 from .dispatcher import Dispatcher
@@ -208,11 +207,11 @@ def main():
             else:
                 status = dispatcher.batch_status(args.batch_id, wait=args.wait)
                 print(json.dumps(status, ensure_ascii=False, indent=2))
-    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, *DatabaseError, subprocess.TimeoutExpired) as error:
         if args.json_errors:
             if isinstance(error, BridgeError):
                 code = error.code
-            elif isinstance(error, sqlite3.Error):
+            elif isinstance(error, DatabaseError):
                 code = "DATABASE_ERROR"
             elif isinstance(error, subprocess.TimeoutExpired):
                 code = "GIT_TIMEOUT"

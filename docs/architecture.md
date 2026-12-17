@@ -102,7 +102,7 @@ The CLI composes one `_Store` and clock per invocation and passes both to `Queue
 | `babojubus/hub.py` | Hub node API (`/node/v1`): node token authentication, per-node batch ownership, long-poll status. |
 | `babojubus/remote.py` | Node-side `RemoteDispatcher` with the same surface as `Dispatcher`, used when the config has `hub`. |
 | `babojubus/server.py` | `MCPServer` dispatcher server, `EventsMCPServer` worker server, MCP `instructions`/annotations/schemas, bearer and OAuth verifiers. |
-| `babojubus/_storage.py` | SQLite schema, connection lifetime, and read/write transaction modes. |
+| `babojubus/_storage.py` | Schema, connection lifetime, and read/write transaction modes for SQLite (default) and PostgreSQL (`postgresql://` URL: advisory write lock, read-only snapshots, small connection pool). |
 | `babojubus/_notifications.py` | Reservation, replay checks, and status projection within the caller's transaction. |
 | `babojubus/_delivery.py` | Shared delivery data types (`Notice`, `Outcome`, `EventOutcome`). |
 | `babojubus/_identity.py` | Shared authenticated worker-subject lookup and rejection for HTTP event and MCP tool surfaces. |

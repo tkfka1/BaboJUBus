@@ -67,7 +67,7 @@ def _signing_key(value: object) -> bytes:
 
 def _has_capacity(db: sqlite3.Connection, worker: str, subscription_id: str, now: int) -> bool:
     count, already_active = db.execute(
-        """SELECT COUNT(*), COALESCE(MAX(id = ?), 0)
+        """SELECT COUNT(*), COALESCE(MAX(CASE WHEN id = ? THEN 1 ELSE 0 END), 0)
            FROM event_subscriptions WHERE worker = ? AND expires_at > ?""",
         (subscription_id, worker, now),
     ).fetchone()
@@ -199,8 +199,10 @@ class EventSubscriptions:
                     """INSERT INTO event_subscriptions(id, worker, url, secret, verified_at, expires_at)
                        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
                          verified_at = excluded.verified_at, expires_at = excluded.expires_at,
-                         previous_secret = CASE WHEN secret != excluded.secret THEN secret ELSE previous_secret END,
-                         rotate_until = CASE WHEN secret != excluded.secret THEN ? ELSE rotate_until END,
+                         previous_secret = CASE WHEN event_subscriptions.secret != excluded.secret
+                           THEN event_subscriptions.secret ELSE event_subscriptions.previous_secret END,
+                         rotate_until = CASE WHEN event_subscriptions.secret != excluded.secret
+                           THEN ? ELSE event_subscriptions.rotate_until END,
                          secret = excluded.secret""",
                     (subscription_id, worker, url, secret, now, expires_at, now + ROTATION_SECONDS),
                 )

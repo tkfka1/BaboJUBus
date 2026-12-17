@@ -242,13 +242,15 @@ class Console:
     def _batch_rows(self) -> list[dict[str, Any]]:
         terminal = tuple(TERMINAL_STATES)
         marks = ",".join("?" * len(terminal))
-        with self.queue._store.transaction(read_only=True) as db:
+        store = self.queue._store
+        with store.transaction(read_only=True) as db:
             rows = db.execute(
                 f"""SELECT b.id, b.created_at, COUNT(t.id) AS total,
-                       SUM(t.state = 'queued') AS queued, SUM(t.state = 'claimed') AS claimed,
-                       SUM(t.state IN ({marks})) AS done,
-                       GROUP_CONCAT(DISTINCT t.worker) AS workers,
-                       GROUP_CONCAT(DISTINCT json_extract(t.payload, '$.project')) AS projects
+                       SUM(CASE WHEN t.state = 'queued' THEN 1 ELSE 0 END) AS queued,
+                       SUM(CASE WHEN t.state = 'claimed' THEN 1 ELSE 0 END) AS claimed,
+                       SUM(CASE WHEN t.state IN ({marks}) THEN 1 ELSE 0 END) AS done,
+                       {store.group_concat("t.worker")} AS workers,
+                       {store.group_concat(store.json_text("t.payload", "project"))} AS projects
                    FROM batches b LEFT JOIN tasks t ON t.batch = b.id
                    GROUP BY b.id ORDER BY b.created_at DESC, b.id LIMIT ?""",
                 (*terminal, BATCH_LIMIT),

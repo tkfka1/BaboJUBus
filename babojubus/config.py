@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from ._storage import is_database_url, validate_database_url
 from .errors import BridgeError, BridgeRejection, PublicBridgeError
 
 
@@ -20,6 +21,8 @@ def _resolve_database_path(value: str, directory: PurePath) -> str:
     """Resolve a database path lexically using the config directory's path flavor."""
     if not value.strip() or "\x00" in value:
         raise ValueError("The database must be a non-blank path without NUL characters.")
+    if is_database_url(value):
+        return validate_database_url(value)
     path = type(directory)(value)
     if path.is_absolute():
         return value

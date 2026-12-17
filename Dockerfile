@@ -1,11 +1,11 @@
-# Worker image. Mount a private directory holding config.json (and the SQLite
+# Worker image (SQLite or PostgreSQL storage). Mount a private directory holding config.json (and the SQLite
 # database next to it) at /data, pass secrets as environment variables, and put
 # a TLS reverse proxy or tunnel in front of port 8731.
 FROM python:3.12-slim AS build
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY babojubus ./babojubus
-RUN pip install --no-cache-dir --prefix=/install .
+RUN pip install --no-cache-dir --prefix=/install ".[postgres]"
 
 FROM python:3.12-slim
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin babojubus \

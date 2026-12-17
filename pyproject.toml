@@ -18,6 +18,9 @@ dependencies = [
     "starlette>=0.27",
 ]
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+
 [project.scripts]
 babojubus = "babojubus.__main__:main"
 

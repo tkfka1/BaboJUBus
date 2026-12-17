@@ -29,7 +29,7 @@ Older versions defaulted bare commands to `./.babojubus/config.json`. Before upg
 
 | Field | Required | Default | Notes |
 | --- | --- | --- | --- |
-| `database` | No | `"state.sqlite3"` | SQLite database filename or relative path (drive/root-free, resolved against `config.json`'s lexical parent) or explicit absolute path. Blank, NUL, and ambiguous Windows drive-relative/rooted-without-drive paths are rejected. |
+| `database` | No | `"state.sqlite3"` | A `postgresql://user@host:5432/name?sslmode=verify-full` URL selects [PostgreSQL storage](#postgresql-storage); otherwise a SQLite database filename or relative path (drive/root-free, resolved against `config.json`'s lexical parent) or explicit absolute path. Blank, NUL, and ambiguous Windows drive-relative/rooted-without-drive paths are rejected. |
 | `lease_seconds` | No | `1800` | Claim lease duration in seconds (`60`–`86400`). |
 | `workers` | Yes | — | Map of worker IDs (`1`–`80` chars: `[A-Za-z0-9][A-Za-z0-9_.-]*`) to worker definitions. At least one worker is required. |
 | `oauth` | For `--oauth` | `null` | OAuth 2.1 verifier settings (`issuer`, `jwks_url`, `resource_url`, optional `scope` defaulting to `"bridge:worker"`). All URLs must use HTTPS without credentials, queries, or fragments; `resource_url` path must be `/mcp`. |
@@ -136,6 +136,22 @@ The Hub serves the node API under `/node/v1` with `Authorization: Bearer <node t
 | `POST /node/v1/tasks/{task_id}/reassign` | `{"request_id", "worker"}`. |
 
 Each batch belongs to the node that created it. Other nodes, and batches created directly on the Hub, return `UNKNOWN_BATCH` / `UNKNOWN_TASK`; reusing another owner's batch ID returns `BATCH_CONFLICT`. Use globally unique `request_id` values (for example UUIDs), because request IDs share one namespace on the Hub. Rotate or revoke a node by changing or removing its token variable and restarting the Hub. Transport failures surface as `HUB_UNREACHABLE`; retry with the same `batch_id` or `request_id`, or check status. Notifications (SMTP credentials, MCP Events) are configured and sent on the Hub.
+
+### PostgreSQL storage
+
+A Hub can keep its queue in PostgreSQL instead of a local SQLite file, for example when the container has no durable volume. Install the extra (`pip install "babojubus[postgres]"`; the container image includes it) and set `database` to a URL:
+
+```json
+{"database": "postgresql://babojubus@db.example:5432/babojubus?sslmode=verify-full&sslrootcert=/etc/babojubus/db-ca.pem"}
+```
+
+- Keep the password out of `config.json` (a URL with a password is rejected): set `PGPASSWORD` in the worker environment or use a libpq `.pgpass` file. Other libpq variables (`PGSSLROOTCERT`, `PGCONNECT_TIMEOUT`) also apply.
+- TLS is required: `sslmode` must be `require`, `verify-ca`, or `verify-full` (the default is `verify-full` when omitted).
+- The worker creates its tables on start. Grant the user `CONNECT` on the database and `CREATE` on its schema; nothing else is needed.
+- Write transactions take one transaction-scoped advisory lock, which serializes claims, lease expiry and notification reservations exactly like SQLite's `BEGIN IMMEDIATE`. Reads use a read-only `REPEATABLE READ` snapshot. Run one Hub per database.
+- There is no migration tool between SQLite and PostgreSQL; start a new queue or copy rows yourself while every writer is stopped.
+
+Tests run against PostgreSQL when `BABOJUBUS_TEST_POSTGRES_URL` (and `PGPASSWORD`) point at a disposable server; each test uses its own schema.
 
 ### Dot Mail (SMTP, recommended)
 
