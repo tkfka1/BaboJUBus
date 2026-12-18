@@ -333,6 +333,7 @@ class EventsMCPServer(MCPServer):
         }
         super().__init__(*args, **kwargs)
         self._events = events
+        self.http_middleware: list[Any] = []
 
     def streamable_http_app(self, **kwargs: Any):
         options = {**self._transport_options, **kwargs}
@@ -347,6 +348,8 @@ class EventsMCPServer(MCPServer):
             EventRequests(route.app.app, self._events, app_options.get("transport_security")),
             app_options.get("max_request_body_size", DEFAULT_MAX_REQUEST_BODY_SIZE),
         )
+        for middleware in self.http_middleware:
+            app.add_middleware(middleware)
         return app
 
     def run(self, transport: Literal["stdio", "sse", "streamable-http"] = "stdio", **kwargs: Any) -> None:

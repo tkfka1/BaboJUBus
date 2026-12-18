@@ -38,6 +38,10 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse({"error": {"code": code, "message": message}}, status_code=status, headers=_HEADERS)
 
 
+class _Busy(Exception):
+    """Too many concurrent long polls for one node."""
+
+
 class NodeAPI:
     def __init__(self, store: _Store, config: Config, dispatcher: Dispatcher, *, clock: Callable[[], float]):
         self.store = store
@@ -84,6 +88,10 @@ class NodeAPI:
                 return _error(400, "REJECTED", str(error))
             except ValidationError as error:
                 return _error(400, "INVALID_INPUT", error.errors(include_input=False, include_url=False)[0]["msg"])
+            except _Busy:
+                response = _error(429, "TOO_MANY_WAITS", "Too many concurrent status waits for this node; retry shortly.")
+                response.headers["Retry-After"] = "2"
+                return response
             except DatabaseError:
                 return _error(503, "STORAGE_UNAVAILABLE", "The Hub queue is temporarily unavailable; retry with the same IDs.")
             return JSONResponse(result, headers=_HEADERS)
@@ -156,7 +164,7 @@ class NodeAPI:
         await asyncio.to_thread(self._owned_batch, batch_id, node)
         wait = min(wait, MAX_WAIT_SECONDS)
         if wait and self._waits.get(node, 0) >= MAX_WAITS_PER_NODE:
-            wait = 0
+            raise _Busy()
         if wait:
             self._waits[node] = self._waits.get(node, 0) + 1
             try:

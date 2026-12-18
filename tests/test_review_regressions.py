@@ -145,12 +145,17 @@ class NodeIsolationTests(HubServerCase):
             self.assertIn(odd.status_code, (400, 411))
             deep = await self.http.post("/node/v1/batches", content=b"[" * 200000, headers={**self.node(NODE_A), "Content-Type": "application/json"})
             self.assertEqual(deep.status_code, 400)
-            # Only MAX_WAITS_PER_NODE long polls per node; extra ones answer immediately.
+            # Only MAX_WAITS_PER_NODE long polls per node; extra ones get 429 with Retry-After.
             started = time.monotonic()
             waits = [self.http.get("/node/v1/batches/w", params={"wait": 3}, headers=self.node(NODE_A)) for _ in range(6)]
             results = await asyncio.gather(*waits)
-            self.assertTrue(all(result.status_code == 200 for result in results))
+            codes = sorted(result.status_code for result in results)
+            self.assertEqual(codes, [200, 200, 200, 200, 429, 429])
+            busy = next(result for result in results if result.status_code == 429)
+            self.assertEqual((busy.headers["retry-after"], busy.json()["error"]["code"]), ("2", "TOO_MANY_WAITS"))
             self.assertLess(time.monotonic() - started, 10)
+            # Another node is not affected by node A's waits.
+            self.assertEqual((await self.http.get("/node/v1/batches/w", headers=self.node(NODE_B))).status_code, 404)
             with self.store.transaction(read_only=True) as db:
                 self.assertEqual(db.execute("SELECT state FROM tasks WHERE id = 'w:1'").fetchone()[0], "queued")
 
@@ -229,6 +234,32 @@ class OAuthHardeningTests(HubServerCase):
                 self.assertEqual(odd.status_code, 403)
 
 
+class AnonymousLimitTests(HubServerCase):
+    extra_auth = {"client_ip_header": "CF-Connecting-IP"}
+
+    async def test_n1_register_and_authorize_are_rate_limited_per_address(self):
+        async with self.running():
+            for _ in range(20):
+                ok = await self.http.post("/register", json={"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none"},
+                                          headers={"CF-Connecting-IP": "203.0.113.5"})
+                self.assertEqual(ok.status_code, 201)
+            limited = await self.http.post("/register", json={"redirect_uris": [REDIRECT]}, headers={"CF-Connecting-IP": "203.0.113.5"})
+            self.assertEqual((limited.status_code, limited.headers["retry-after"]), (429, "60"))
+            other = await self.http.post("/register", json={"redirect_uris": [REDIRECT], "token_endpoint_auth_method": "none"},
+                                         headers={"CF-Connecting-IP": "198.51.100.1"})
+            self.assertEqual(other.status_code, 201)
+
+    async def test_n1b_owner_signs_in_while_many_addresses_fail(self):
+        async with self.running():
+            from babojubus import web
+            with patch.object(web, "LOGIN_FAILURES_GLOBAL", 5), patch("babojubus.web.asyncio.sleep") as sleep:
+                for index in range(8):
+                    await self.http.post("/console/login", data={"password": "wrong"}, headers={"CF-Connecting-IP": f"192.0.2.{index}"})
+                owner = await self.http.post("/console/login", data={"password": PASSWORD}, headers={"CF-Connecting-IP": "198.51.100.9"})
+            self.assertEqual(owner.status_code, 303)
+            self.assertIn(3, [call.args[0] for call in sleep.call_args_list])
+
+
 class RedirectAllowlistTests(HubServerCase):
     extra_auth = {"redirect_hosts": ["chatgpt.com"]}
 
@@ -266,7 +297,7 @@ class ConfigAndClientTests(unittest.TestCase):
         with patch.dict(os.environ, {"NODE_TOKEN": NODE_A}):
             remote = RemoteDispatcher(Hub(url="https://hub.example.com", token_env="NODE_TOKEN"), transport=httpx.MockTransport(handler))
         remote.batch_status("b", wait=1)
-        self.assertEqual(calls, ["1"])  # rounds up instead of sending wait=0
+        self.assertEqual(calls[0], "1")  # rounds up instead of sending wait=0
         calls.clear()
         started = time.monotonic()
         with patch("babojubus.remote.HUB_WAIT_SECONDS", 1):

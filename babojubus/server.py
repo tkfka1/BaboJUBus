@@ -12,7 +12,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import AnyHttpUrl, Field
-from starlette.responses import PlainTextResponse
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse
 
 from ._identity import authenticated_worker
 from .auth_server import BuiltinAuthProvider
@@ -24,7 +25,34 @@ from .hub import NodeAPI
 from .errors import BridgeRejection
 from .mcp_events import EventsMCPServer
 from .queue import Instruction, Queue, Result, Task
-from .web import Console
+from .web import Console, RateLimiter, client_address
+
+# Unauthenticated OAuth endpoints that write state: per-address budget (requests per 10 minutes).
+ANONYMOUS_LIMITS = {"/register": 20, "/authorize": 60}
+
+
+def anonymous_limit_middleware(header: str | None):
+    limiters = {path: RateLimiter(limit, 600) for path, limit in ANONYMOUS_LIMITS.items()}
+    header = header.lower() if header else None
+
+    class AnonymousLimit:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            limiter = limiters.get(scope.get("path")) if scope["type"] == "http" else None
+            if limiter is not None and scope.get("method") != "OPTIONS":
+                address = client_address(Request(scope), header)
+                if not limiter.allow(address):
+                    response = JSONResponse(
+                        {"error": "temporarily_unavailable", "error_description": "Too many requests; try again later."},
+                        status_code=429, headers={"Retry-After": "60"},
+                    )
+                    await response(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+
+    return AnonymousLimit
 
 
 DISPATCHER_INSTRUCTIONS = (
@@ -296,6 +324,7 @@ def worker_server(
         for route in NodeAPI(queue._store, config, dispatcher, clock=queue._clock).routes():
             server.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
     if console is not None:
+        server.http_middleware.append(anonymous_limit_middleware(builtin.client_ip_header))
         for route in console.routes():
             server.custom_route(route.path, methods=sorted(route.methods or ()))(route.endpoint)
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if scope else None

@@ -82,13 +82,17 @@ class _LoginLimiter:
             entries.popleft()
 
     def blocked(self, address: str) -> bool:
-        self._trim(self.total)
         entries = self.failures.get(address)
         if entries is not None:
             self._trim(entries)
             if not entries:
                 del self.failures[address]
-        return len(self.total) >= LOGIN_FAILURES_GLOBAL or len(self.failures.get(address, ())) >= LOGIN_FAILURES
+        return len(self.failures.get(address, ())) >= LOGIN_FAILURES
+
+    def slow(self) -> bool:
+        """Many failures across addresses: slow every attempt down, but never refuse a correct password."""
+        self._trim(self.total)
+        return len(self.total) >= LOGIN_FAILURES_GLOBAL
 
     def fail(self, address: str) -> None:
         now = self.clock()
@@ -97,6 +101,36 @@ class _LoginLimiter:
             for stale in [key for key, entries in self.failures.items() if not entries or entries[-1] < now - LOGIN_WINDOW_SECONDS]:
                 del self.failures[stale]
         self.failures.setdefault(address, deque()).append(now)
+
+
+class RateLimiter:
+    """Sliding-window request budget per client address (in-process)."""
+
+    def __init__(self, limit: int, window: float, clock: Callable[[], float] = time.time):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.hits: dict[str, deque[float]] = {}
+
+    def allow(self, address: str) -> bool:
+        now = self.clock()
+        entries = self.hits.setdefault(address, deque())
+        while entries and entries[0] <= now - self.window:
+            entries.popleft()
+        if len(entries) >= self.limit:
+            return False
+        entries.append(now)
+        if len(self.hits) > MAX_TRACKED_ADDRESSES:
+            for key in [key for key, value in self.hits.items() if not value or value[-1] <= now - self.window]:
+                del self.hits[key]
+        return True
+
+
+def client_address(request: Request, header: str | None) -> str:
+    """Client address: the trusted proxy header when configured, else the TCP peer."""
+    if header:
+        value = request.headers.get(header, "").split(",")[-1].strip()
+        if value and len(value) <= 64:
+            return value
+    return request.client.host if request.client else "unknown"
 
 
 class Console:
@@ -149,11 +183,7 @@ class Console:
         return HTMLResponse(document, status_code=status, headers=self.headers)
 
     def _client_address(self, request: Request) -> str:
-        if self.client_ip_header:
-            value = request.headers.get(self.client_ip_header, "").split(",")[0].strip()
-            if value and len(value) <= 64:
-                return value
-        return request.client.host if request.client else "unknown"
+        return client_address(request, self.client_ip_header)
 
     def _host_ok(self, request: Request) -> bool:
         return request.headers.get("host", "").lower() in self.allowed_hosts
@@ -215,6 +245,8 @@ class Console:
         address = self._client_address(request)
         if self.limiter.blocked(address):
             return self._login_form(next_url, "Too many failed attempts. Try again later.", 429)
+        if self.limiter.slow():
+            await asyncio.sleep(3)
         supplied = str(form.get("password", "")).encode("utf-8")
         if not compare_digest(supplied, self.password):
             self.limiter.fail(address)

@@ -2,6 +2,7 @@ import os
 import re
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -177,6 +178,11 @@ class _PostgresConnection:
             cursor.executemany(self._sql(sql), [self._values(row) for row in rows])
 
 
+def _close_all(connections: list[Any]) -> None:
+    while connections:
+        connections.pop().close()
+
+
 class _Postgres:
     def __init__(self, url: str):
         if psycopg is None:
@@ -185,6 +191,8 @@ class _Postgres:
         self._idle: list[Any] = []
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        # Close idle pooled connections when the store is discarded or the process exits.
+        weakref.finalize(self, _close_all, self._idle)
 
     def _open(self):
         # Keep any options from the URL (for example a search_path) and add a server-side guard.
@@ -232,6 +240,9 @@ class _Postgres:
                 return connection, self._begin(connection, read_only)
             except psycopg.OperationalError:
                 connection.close()
+            except BaseException:
+                connection.close()
+                raise
         connection = self._open()
         try:
             return connection, self._begin(connection, read_only)

@@ -60,7 +60,7 @@ CODE_SECONDS = 300
 LAST_USED_GRANULARITY = 60
 # A client with no grant and no pending request may be evicted after this long.
 UNUSED_CLIENT_SECONDS = 3600
-MAX_PENDING_REQUESTS = 100
+MAX_PENDING_REQUESTS = 1000
 MAX_PENDING_PER_CLIENT = 10
 # A rotated refresh token may be presented again this long (lost response); later reuse revokes the grant.
 REFRESH_GRACE_SECONDS = 60

@@ -54,6 +54,8 @@ class RemoteDispatcher:
         error = (body or {}).get("error") if isinstance(body, dict) else None
         code = error.get("code") if isinstance(error, dict) else None
         message = error.get("message") if isinstance(error, dict) else None
+        if response.status_code == 429 and code == "TOO_MANY_WAITS":
+            return {"_retry": True}
         if response.status_code == 401:
             raise PublicBridgeError("HUB_UNAUTHORIZED", f"The Hub rejected the node token in {self.hub.token_env}.")
         if code and code not in ("REJECTED", "INVALID_INPUT") and isinstance(message, str):
@@ -102,7 +104,12 @@ class RemoteDispatcher:
             step = min(remaining, HUB_WAIT_SECONDS)
             started = time.monotonic()
             status = self._request("GET", path, params={"wait": step}, extra_timeout=step)
-            if remaining <= step or all(task["state"] in TERMINAL_STATES for task in status["tasks"]):
+            if status.get("_retry"):
+                if time.monotonic() >= deadline:
+                    return self._request("GET", path, params={"wait": 0})
+                time.sleep(min(2.0, max(0.0, deadline - time.monotonic())))
+                continue
+            if all(task["state"] in TERMINAL_STATES for task in status["tasks"]) or time.monotonic() >= deadline:
                 return status
             # A proxy or older Hub may answer before the requested wait; never spin.
             early = step - (time.monotonic() - started)
